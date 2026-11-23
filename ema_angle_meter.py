@@ -83,7 +83,7 @@ class EmaAngleConfig:
     ema_length: int = 20          # input.int  "EMA Length"
     lookback: int = 5             # input.int  "Slope Lookback Bars" (minval=1)
     atr_length: int = 14          # input.int  "ATR Normalization Length"
-    flat_threshold: float = 5.0   # input.float "Flat Threshold (Degrees)"
+    flat_threshold: float = 6.0   # input.float "Flat Threshold (Degrees)"
 
     def __post_init__(self) -> None:
         if self.ema_length < 1:
@@ -151,6 +151,23 @@ def _rma(values: np.ndarray, length: int) -> np.ndarray:
     return out
 
 
+def _rsi(series: pd.Series, length: int = 14) -> pd.Series:
+    """Wilder RSI, seeded with the SMA of the first `length` price changes."""
+    delta = series.diff().to_numpy(dtype=float)
+    gains = np.clip(delta[1:], 0, None)
+    losses = np.clip(-delta[1:], 0, None)
+    average_gain = _rma(gains, length)
+    average_loss = _rma(losses, length)
+
+    denominator = average_gain + average_loss
+    values = np.full(len(series), np.nan, dtype=float)
+    rsi = np.full(len(delta) - 1, np.nan, dtype=float)
+    np.divide(100 * average_gain, denominator, out=rsi, where=denominator != 0)
+    rsi[(average_gain == 0) & (average_loss == 0)] = 50.0
+    values[1:] = rsi
+    return pd.Series(values, index=series.index)
+
+
 def _ema(series: pd.Series, length: int) -> pd.Series:
     """Pine ta.ema: alpha = 2/(length+1), seeded with the first value."""
     return series.ewm(alpha=2.0 / (length + 1), adjust=False).mean()
@@ -172,7 +189,7 @@ def compute_ema_angle(
     Returns
     -------
     DataFrame (same index) with columns:
-        close, ema, atr, slope, angle, trend, color
+        close, ema, ema_distance_pct, atr, rsi_14, slope, angle, trend, color
     """
     cfg = config or EmaAngleConfig()
     data = _normalise_columns(df)
@@ -181,6 +198,8 @@ def compute_ema_angle(
 
     close = data["close"]
     ema = _ema(close, cfg.ema_length)
+    ema_distance_pct = (close - ema) / ema.where(ema != 0) * 100
+    rsi_14 = _rsi(close)
 
     tr = _true_range(data["high"], data["low"], close)
     atr = pd.Series(_rma(tr.to_numpy(dtype=float), cfg.atr_length), index=data.index)
@@ -206,7 +225,9 @@ def compute_ema_angle(
         {
             "close": close,
             "ema": ema,
+            "ema_distance_pct": ema_distance_pct,
             "atr": atr,
+            "rsi_14": rsi_14,
             "slope": slope,
             "angle": angle,
             "trend": trend,
@@ -226,6 +247,12 @@ def latest_reading(result: pd.DataFrame) -> Dict[str, object]:
         "date": result.index[-1],
         "close": float(last["close"]),
         "ema": float(last["ema"]),
+        "ema_distance_pct": (
+            float(last["ema_distance_pct"])
+            if pd.notna(last["ema_distance_pct"])
+            else float("nan")
+        ),
+        "rsi_14": float(last["rsi_14"]) if pd.notna(last["rsi_14"]) else float("nan"),
         "angle": angle,
         "angle_text": "n/a" if math.isnan(angle) else f"{angle:.2f}°",
         "trend": str(last["trend"]),
@@ -478,12 +505,18 @@ def main(argv: Optional[list] = None) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    view = hist[["close", "ema", "atr", "angle", "trend"]].round(2)
+    view = hist[
+        ["close", "ema", "ema_distance_pct", "atr", "rsi_14", "angle", "trend"]
+    ].round(2)
     with pd.option_context("display.max_rows", None, "display.width", 120):
         print(view.to_string())
 
     r = latest_reading(hist)
-    print(f"\n{args.symbol.upper()}  |  EMA {cfg.ema_length} ANGLE: {r['angle_text']}  |  TREND: {r['trend']}")
+    rsi_text = "n/a" if math.isnan(r["rsi_14"]) else f"{r['rsi_14']:.2f}"
+    print(
+        f"\n{args.symbol.upper()}  |  EMA {cfg.ema_length} ANGLE: {r['angle_text']}"
+        f"  |  RSI(14): {rsi_text}  |  TREND: {r['trend']}"
+    )
 
     if args.csv:
         hist.drop(columns=["color"]).to_csv(args.csv, index_label="date")
