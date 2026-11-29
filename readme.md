@@ -46,3 +46,35 @@ The reusable Kite access token is stored in
 in `created_at`. When the stored token was created today, the app uses it
 directly. When it is missing, from an earlier date, or rejected by Kite, the
 app asks for a new Kite login and replaces the stored token and timestamp.
+
+## Sector status dashboard
+
+The sector dashboard reads
+`chartink_csv/Backtest Final-Stock-Selection-Screen.csv` and ranks sectors by
+distinct symbols in each of the latest three calendar months available in that
+file. Repeated scan rows for the same symbol and sector count only once.
+Sector stock lists are grouped into Monday-to-Sunday calendar weeks clipped to
+the month boundaries; each week includes only symbols scanned during that week.
+Rows classified under the `Indices` sector are excluded from rankings, stock
+lists, and monthly stock totals.
+Sector detail pages show populated weeks newest-first in full-width tables with
+symbol, sector, and industry columns. Industry values are read from
+`masterdata_excels/ticker-master-data.xlsx`; unmatched symbols have a blank
+industry cell. Symbol codes use larger, readable text, with horizontal table
+scrolling on narrow screens.
+
+The main dashboard links to **Weekly Sector Rankings**, which ranks every
+classified sector by distinct stocks for each populated week in those same
+months. Weeks and months are shown newest-first; stocks are counted only in the
+week they were scanned and are not carried forward. The sector names link to
+their month-specific stock lists. Every displayed stock symbol links to its
+NSE chart on TradingView and opens in a new browser tab.
+
+Start it from the repository root:
+
+```powershell
+.\.venv\Scripts\python.exe .\sector_status.py
+```
+
+The dashboard opens at `http://127.0.0.1:8001`. The monthly rankings are also
+available as JSON at `http://127.0.0.1:8001/api/sector-summary`.
