@@ -58,9 +58,10 @@ the month boundaries; each week includes only symbols scanned during that week.
 Rows classified under the `Indices` sector are excluded from rankings, stock
 lists, and monthly stock totals.
 Sector detail pages show populated weeks newest-first in full-width tables with
-symbol, sector, industry, market-cap, and stock-note columns. Industry values
-are read from `masterdata_excels/ticker-master-data.xlsx`; unmatched symbols
-have a blank industry cell. Market-cap labels come from the CSV's
+symbol, company name, industry, market-cap, and stock-note columns. Company
+names and industry values are read from
+`masterdata_excels/ticker-master-data.xlsx`; unmatched symbols have blank cells.
+Industry names use title case. Market-cap labels come from the CSV's
 `Marketcapname` column.
 
 Stock notes are stored in a dedicated `Stock Notes` worksheet in

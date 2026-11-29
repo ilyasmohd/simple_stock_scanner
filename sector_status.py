@@ -542,10 +542,10 @@ def _build_weekly_rankings(
     return weekly_rankings
 
 
-def load_industry_lookup(
+def load_stock_details_lookup(
     masterdata_path: Path = MASTERDATA_PATH,
-) -> dict[str, str]:
-    """Load symbol-to-industry mappings from every master-data worksheet."""
+) -> dict[str, dict[str, str]]:
+    """Load symbol-to-industry and company-name mappings from stock sheets."""
     with pd.ExcelFile(masterdata_path) as workbook:
         stock_sheets = [
             sheet
@@ -558,20 +558,43 @@ def load_industry_lookup(
         worksheets = pd.read_excel(
             workbook,
             sheet_name=stock_sheets,
-            usecols=["Symbol", "Industry"],
+            usecols=lambda column: str(column).strip()
+            in {"Symbol", "Industry", "Name"},
             dtype="string",
         )
-    industry_rows = pd.concat(worksheets.values(), ignore_index=True)
-    industry_rows["Symbol"] = (
-        industry_rows["Symbol"].fillna("").str.strip().str.upper()
-    )
-    industry_rows["Industry"] = (
-        industry_rows["Industry"].fillna("").str.strip()
-    )
-    industry_rows = industry_rows[industry_rows["Symbol"].ne("")].drop_duplicates(
+    normalized_worksheets = []
+    for sheet_name, worksheet in worksheets.items():
+        missing_columns = {"Symbol", "Industry"}.difference(worksheet.columns)
+        if missing_columns:
+            raise ValueError(
+                f"The '{sheet_name}' worksheet is missing required column(s): "
+                + ", ".join(sorted(missing_columns))
+            )
+        if "Name" not in worksheet.columns:
+            worksheet["Name"] = ""
+        normalized_worksheets.append(worksheet[["Symbol", "Industry", "Name"]])
+
+    stock_rows = pd.concat(normalized_worksheets, ignore_index=True)
+    stock_rows["Symbol"] = stock_rows["Symbol"].fillna("").str.strip().str.upper()
+    for column in ("Industry", "Name"):
+        stock_rows[column] = stock_rows[column].fillna("").str.strip()
+    stock_rows = stock_rows[stock_rows["Symbol"].ne("")].drop_duplicates(
         "Symbol", keep="first"
     )
-    return dict(zip(industry_rows["Symbol"], industry_rows["Industry"]))
+    return {
+        row.Symbol: {"industry": row.Industry, "name": row.Name}
+        for row in stock_rows.itertuples(index=False)
+    }
+
+
+def load_industry_lookup(
+    masterdata_path: Path = MASTERDATA_PATH,
+) -> dict[str, str]:
+    """Load symbol-to-industry mappings from every master-data worksheet."""
+    stock_details = load_stock_details_lookup(masterdata_path)
+    return {
+        symbol: details["industry"] for symbol, details in stock_details.items()
+    }
 
 
 def _render_sector_row(
@@ -1139,7 +1162,7 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
 
     escaped_sector = html.escape(selected_sector["name"])
     escaped_month = html.escape(month["label"])
-    industry_lookup = load_industry_lookup()
+    stock_details_lookup = load_stock_details_lookup()
     notes_lookup = load_stock_notes()
     ignored_symbols = load_stock_ignores()
     invested_symbols = load_stock_investments()
@@ -1167,6 +1190,12 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
             row_class = "stock-row"
             if status_classes:
                 row_class += " " + " ".join(status_classes)
+            stock_details = stock_details_lookup.get(
+                symbol, {"industry": "", "name": ""}
+            )
+            company_name = stock_details["name"]
+            escaped_company_name = html.escape(company_name, quote=True)
+            escaped_industry = html.escape(stock_details["industry"].title())
             market_cap = week["market_caps"].get(symbol, "")
             escaped_market_cap = html.escape(market_cap)
             saved_note = html.escape(notes_lookup.get(symbol, ""))
@@ -1177,9 +1206,9 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
                 f"<tr class='{row_class}' data-symbol='"
                 f"{escaped_symbol}'>"
                 f"<td class='symbol-code'>{_render_tradingview_link(symbol)}</td>"
-                f"<td class='sector-cell'>{escaped_sector}</td>"
-                f"<td class='industry-cell'>"
-                f"{html.escape(industry_lookup.get(symbol, ''))}</td>"
+                f"<td class='company-name' title='{escaped_company_name}'>"
+                f"{escaped_company_name}</td>"
+                f"<td class='industry-cell'>{escaped_industry}</td>"
                 f"<td class='market-cap-cell'>{market_cap_cell}</td>"
                 "<td class='note-cell'><form class='stock-note-form' "
                 f"data-symbol='{escaped_symbol}'>"
@@ -1230,8 +1259,9 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
             f"<span class='week-date-summary'>{html.escape(week['date_range'])} · "
             f"{week['stock_count']} stocks</span></header>"
             "<div class='table-wrap'><table class='week-stock-table'>"
-            "<thead><tr><th scope='col'>Symbol</th><th scope='col'>Sector</th>"
-            "<th scope='col'>Industry</th><th scope='col'>Market cap</th>"
+            "<thead><tr><th scope='col'>Symbol</th>"
+            "<th scope='col'>Company name</th><th scope='col'>Industry</th>"
+            "<th scope='col'>Market cap</th>"
             "<th scope='col'>Stock note</th><th scope='col'>Ignore</th>"
             "<th scope='col'>Invest</th></tr></thead>"
             f"<tbody>{''.join(stock_rows)}</tbody></table></div></section>"
@@ -1298,10 +1328,10 @@ h1 {{ margin:6px 0 4px; font-size:clamp(28px,5vw,42px); line-height:1.15;
 .week-stock-table th {{ padding:12px 16px; color:#66728a; background:#f7f8fc;
   font-size:10px; font-weight:800; letter-spacing:.8px; text-transform:uppercase; }}
 .week-stock-table th:nth-child(1) {{ width:14%; }}
-.week-stock-table th:nth-child(2) {{ width:15%; }}
+.week-stock-table th:nth-child(2) {{ width:17%; }}
 .week-stock-table th:nth-child(3) {{ width:12%; }}
 .week-stock-table th:nth-child(4) {{ width:9%; }}
-.week-stock-table th:nth-child(5) {{ width:36%; }}
+.week-stock-table th:nth-child(5) {{ width:34%; }}
 .week-stock-table th:nth-child(6),.week-stock-table th:nth-child(7) {{ width:7%; }}
 .week-stock-table th:first-child {{ position:sticky; left:0; z-index:2; }}
 .week-stock-table td {{ padding:5px 10px; border-top:1px solid #edf0f5;
@@ -1312,11 +1342,12 @@ h1 {{ margin:6px 0 4px; font-size:clamp(28px,5vw,42px); line-height:1.15;
   font:750 16px ui-monospace,SFMono-Regular,Menlo,monospace; }}
 .week-stock-table .symbol-code a {{ color:inherit; text-decoration:none; }}
 .week-stock-table .symbol-code a:hover {{ color:#5549cb; text-decoration:underline; }}
-.week-stock-table .sector-cell {{ width:15%; color:#5c55b5; font-weight:650; }}
+.week-stock-table .company-name {{ width:17%; overflow:hidden;
+  text-overflow:ellipsis; white-space:nowrap; }}
 .week-stock-table .industry-cell {{ width:12%; }}
 .market-cap-cell {{ width:9%; color:#44516a; white-space:nowrap; }}
 .market-cap-missing {{ color:#9aa3b5; }}
-.note-cell {{ width:36%; min-width:360px; }}
+.note-cell {{ width:34%; min-width:360px; }}
 .stock-note-form {{ display:grid; grid-template-columns:minmax(0,1fr) auto;
   align-items:center; gap:5px; }}
 .stock-note-input {{ min-height:38px; width:100%; resize:vertical; padding:5px 8px;
@@ -1345,14 +1376,14 @@ h1 {{ margin:6px 0 4px; font-size:clamp(28px,5vw,42px); line-height:1.15;
 .ignore-status.error,.invest-status.error {{ color:#b33d45; }}
 .stock-row.ignored td {{ color:#8892a4; background:#eceff4; }}
 .stock-row.ignored .symbol-code {{ background:#eceff4; }}
-.stock-row.ignored .symbol-code a,.stock-row.ignored .sector-cell {{
+.stock-row.ignored .symbol-code a,.stock-row.ignored .company-name {{
   color:#8892a4; }}
 .stock-row.ignored .market-cap-cell,.stock-row.ignored .industry-cell {{
   color:#8892a4; }}
 .stock-row.ignored .stock-note-input {{ color:#8892a4; background:#f1f3f6; }}
 .stock-row.invested td {{ background:#f1faf4; }}
 .stock-row.invested .symbol-code {{ background:#f1faf4; }}
-.stock-row.invested .symbol-code a,.stock-row.invested .sector-cell {{
+.stock-row.invested .symbol-code a,.stock-row.invested .company-name {{
   color:#32734a; }}
 .stock-row.invested .stock-note-input {{ background:#fbfefc; }}
 .stock-row[hidden] {{ display:none; }}

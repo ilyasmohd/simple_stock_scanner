@@ -16,6 +16,7 @@ from sector_status import (
     build_sector_summary,
     home,
     load_industry_lookup,
+    load_stock_details_lookup,
     load_stock_ignores,
     load_stock_investments,
     load_stock_notes,
@@ -206,8 +207,13 @@ class BuildSectorSummaryTests(unittest.TestCase):
         with (
             patch("sector_status.build_sector_summary", return_value=summary),
             patch(
-                "sector_status.load_industry_lookup",
-                return_value={"FFF": "Pharmaceuticals"},
+                "sector_status.load_stock_details_lookup",
+                return_value={
+                    "FFF": {
+                        "industry": "pHARmaceuticals",
+                        "name": "FFF Pharmaceuticals Ltd",
+                    }
+                },
             ),
             patch(
                 "sector_status.load_stock_notes",
@@ -230,6 +236,7 @@ class BuildSectorSummaryTests(unittest.TestCase):
         self.assertIn("Stocks selected in September 2026", september_html)
         self.assertIn("AAA", september_html)
         self.assertIn("BBB", september_html)
+        self.assertIn("<td class='company-name' title=''></td>", september_html)
         self.assertNotIn("FFF", september_html)
         self.assertIn("<td class='industry-cell'></td>", september_html)
         self.assertIn("Stocks selected in November 2026", november_html)
@@ -238,13 +245,19 @@ class BuildSectorSummaryTests(unittest.TestCase):
         self.assertIn("FFF", november_html)
         self.assertIn("Pharmaceuticals", november_html)
         self.assertIn("<th scope='col'>Symbol</th>", november_html)
-        self.assertIn("<th scope='col'>Sector</th>", november_html)
+        self.assertIn("<th scope='col'>Company name</th>", november_html)
+        self.assertNotIn("<th scope='col'>Sector</th>", november_html)
         self.assertIn("<th scope='col'>Industry</th>", november_html)
         self.assertIn("<th scope='col'>Market cap</th>", november_html)
         self.assertIn("<th scope='col'>Stock note</th>", november_html)
         self.assertIn("<th scope='col'>Ignore</th>", november_html)
         self.assertIn("<th scope='col'>Invest</th>", november_html)
         self.assertIn("<td class='market-cap-cell'>Mid Cap</td>", november_html)
+        self.assertIn(
+            "<td class='company-name' title='FFF Pharmaceuticals Ltd'>"
+            "FFF Pharmaceuticals Ltd</td>",
+            november_html,
+        )
         self.assertIn(
             "<tr class='stock-row ignored' data-symbol='FFF'>", november_html
         )
@@ -393,6 +406,27 @@ class StockNotePersistenceTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
+
+    def test_stock_details_lookup_returns_blank_name_when_column_is_missing(
+        self,
+    ) -> None:
+        self.assertEqual(
+            load_stock_details_lookup(self.workbook_path),
+            {"AAA": {"industry": "Software", "name": ""}},
+        )
+
+    def test_stock_details_lookup_reads_company_names(self) -> None:
+        workbook = load_workbook(self.workbook_path)
+        worksheet = workbook["Technology"]
+        worksheet["C1"] = "Name"
+        worksheet["C2"] = "Acme Industries Ltd."
+        workbook.save(self.workbook_path)
+        workbook.close()
+
+        self.assertEqual(
+            load_stock_details_lookup(self.workbook_path),
+            {"AAA": {"industry": "Software", "name": "Acme Industries Ltd."}},
+        )
 
     def test_notes_are_added_updated_and_removed_without_changing_stock_sheets(self) -> None:
         self.assertEqual(load_stock_notes(self.workbook_path), {})
