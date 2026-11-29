@@ -16,10 +16,14 @@ from sector_status import (
     build_sector_summary,
     home,
     load_industry_lookup,
+    load_stock_ignores,
     load_stock_notes,
+    save_stock_ignore,
     save_stock_note,
     sector_detail,
+    StockIgnoreUpdate,
     StockNoteUpdate,
+    update_stock_ignore,
     update_stock_note,
     weekly_sector_rankings,
 )
@@ -205,6 +209,10 @@ class BuildSectorSummaryTests(unittest.TestCase):
                 "sector_status.load_stock_notes",
                 return_value={"FFF": "Review earnings before entry."},
             ),
+            patch(
+                "sector_status.load_stock_ignores",
+                return_value={"FFF"},
+            ),
         ):
             september_page = sector_detail("2026-09", "Technology")
             november_page = sector_detail("2026-11", "Technology")
@@ -226,7 +234,15 @@ class BuildSectorSummaryTests(unittest.TestCase):
         self.assertIn("<th scope='col'>Industry</th>", november_html)
         self.assertIn("<th scope='col'>Market cap</th>", november_html)
         self.assertIn("<th scope='col'>Stock note</th>", november_html)
-        self.assertIn("<span class='market-cap-tag'>Mid Cap</span>", november_html)
+        self.assertIn("<th scope='col'>Ignore</th>", november_html)
+        self.assertIn("<td class='market-cap-cell'>Mid Cap</td>", november_html)
+        self.assertIn(
+            "<tr class='stock-row ignored' data-symbol='FFF'>", november_html
+        )
+        self.assertIn(
+            "class='stock-ignore-input' type='checkbox' data-symbol='FFF' checked",
+            november_html,
+        )
         self.assertIn(
             ">Review earnings before entry.</textarea>", november_html
         )
@@ -371,6 +387,24 @@ class StockNotePersistenceTests(unittest.TestCase):
         self.assertEqual(workbook["Stock Notes"].max_row, 1)
         workbook.close()
 
+    def test_ignored_symbols_are_saved_in_a_separate_sheet_and_removed_when_unchecked(
+        self,
+    ) -> None:
+        self.assertEqual(load_stock_ignores(self.workbook_path), set())
+        self.assertFalse(save_stock_ignore("newstock", True, self.workbook_path))
+        self.assertEqual(load_stock_ignores(self.workbook_path), {"NEWSTOCK"})
+        self.assertEqual(load_stock_notes(self.workbook_path), {})
+        self.assertEqual(
+            load_industry_lookup(self.workbook_path),
+            {"AAA": "Software"},
+        )
+
+        self.assertTrue(save_stock_ignore("NEWSTOCK", False, self.workbook_path))
+        self.assertEqual(load_stock_ignores(self.workbook_path), set())
+        workbook = load_workbook(self.workbook_path)
+        self.assertEqual(workbook["Ignored Stocks"].max_row, 1)
+        workbook.close()
+
     def test_note_endpoint_persists_to_the_configured_workbook(self) -> None:
         with patch("sector_status.MASTERDATA_PATH", self.workbook_path):
             saved = update_stock_note(
@@ -382,6 +416,19 @@ class StockNotePersistenceTests(unittest.TestCase):
         self.assertFalse(saved["removed"])
         self.assertTrue(removed["removed"])
         self.assertEqual(load_stock_notes(self.workbook_path), {})
+
+    def test_ignore_endpoint_updates_the_ignore_sheet(self) -> None:
+        with patch("sector_status.MASTERDATA_PATH", self.workbook_path):
+            ignored = update_stock_ignore(
+                StockIgnoreUpdate(symbol="aaa", ignored=True)
+            )
+            restored = update_stock_ignore(
+                StockIgnoreUpdate(symbol="AAA", ignored=False)
+            )
+
+        self.assertTrue(ignored["ignored"])
+        self.assertFalse(restored["ignored"])
+        self.assertEqual(load_stock_ignores(self.workbook_path), set())
 
 
 if __name__ == "__main__":

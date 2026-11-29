@@ -34,6 +34,8 @@ MASTERDATA_PATH = (
 )
 REQUIRED_COLUMNS = {"Date", "Symbol", "Sector"}
 NOTES_SHEET_NAME = "Stock Notes"
+IGNORED_SHEET_NAME = "Ignored Stocks"
+NON_STOCK_SHEET_NAMES = {NOTES_SHEET_NAME, IGNORED_SHEET_NAME}
 MARKET_CAP_LABELS = {
     "largecap": "Large Cap",
     "midcap": "Mid Cap",
@@ -41,12 +43,17 @@ MARKET_CAP_LABELS = {
 }
 
 app = FastAPI(title="Sector Status Dashboard")
-NOTES_WRITE_LOCK = threading.Lock()
+MASTERDATA_WRITE_LOCK = threading.Lock()
 
 
 class StockNoteUpdate(BaseModel):
     symbol: str
     note: str
+
+
+class StockIgnoreUpdate(BaseModel):
+    symbol: str
+    ignored: bool
 
 
 def _render_tradingview_link(
@@ -70,79 +77,113 @@ def _render_tradingview_link(
     )
 
 
-def load_stock_notes(
-    masterdata_path: Path = MASTERDATA_PATH,
-) -> dict[str, str]:
-    """Load saved notes from the optional Stock Notes worksheet."""
+def _load_symbol_sheet_values(
+    masterdata_path: Path, sheet_name: str, value_header: str
+) -> dict[str, Any]:
+    """Read symbol-keyed values from a workbook worksheet."""
     workbook = load_workbook(masterdata_path, read_only=True, data_only=True)
     try:
-        if NOTES_SHEET_NAME not in workbook.sheetnames:
+        if sheet_name not in workbook.sheetnames:
             return {}
-        worksheet = workbook[NOTES_SHEET_NAME]
+        worksheet = workbook[sheet_name]
         headers = {
             str(cell.value).strip().casefold(): cell.column
             for cell in worksheet[1]
             if cell.value is not None
         }
-        if "symbol" not in headers or "note" not in headers:
+        value_key = value_header.casefold()
+        if "symbol" not in headers or value_key not in headers:
             raise ValueError(
-                f"The '{NOTES_SHEET_NAME}' worksheet must have Symbol and Note columns."
+                f"The '{sheet_name}' worksheet must have Symbol and "
+                f"{value_header} columns."
             )
 
-        notes: dict[str, str] = {}
+        values: dict[str, Any] = {}
         for row in worksheet.iter_rows(min_row=2, values_only=True):
             raw_symbol = row[headers["symbol"] - 1]
-            raw_note = row[headers["note"] - 1]
+            value = row[headers[value_key] - 1]
             symbol = str(raw_symbol or "").strip().upper()
-            note = str(raw_note or "").strip()
-            if not symbol or not note:
+            if not symbol or value is None:
                 continue
-            if symbol in notes:
+            if isinstance(value, str) and not value.strip():
+                continue
+            if symbol in values:
                 raise ValueError(
-                    f"The '{NOTES_SHEET_NAME}' worksheet contains duplicate notes for {symbol}."
+                    f"The '{sheet_name}' worksheet contains duplicate entries for {symbol}."
                 )
-            notes[symbol] = note
-        return notes
+            values[symbol] = value
+        return values
     finally:
         workbook.close()
 
 
-def save_stock_note(
-    symbol: str, note: str, masterdata_path: Path = MASTERDATA_PATH
+def load_stock_notes(
+    masterdata_path: Path = MASTERDATA_PATH,
+) -> dict[str, str]:
+    """Load saved notes from the optional Stock Notes worksheet."""
+    values = _load_symbol_sheet_values(masterdata_path, NOTES_SHEET_NAME, "Note")
+    return {
+        symbol: note
+        for symbol, value in values.items()
+        if (note := str(value).strip())
+    }
+
+
+def load_stock_ignores(masterdata_path: Path = MASTERDATA_PATH) -> set[str]:
+    """Load symbols marked as ignored in the optional Ignored Stocks worksheet."""
+    values = _load_symbol_sheet_values(
+        masterdata_path, IGNORED_SHEET_NAME, "Ignored"
+    )
+    return {
+        symbol
+        for symbol, value in values.items()
+        if value is True or str(value).strip().casefold() in {"true", "1", "yes"}
+    }
+
+
+def _save_symbol_sheet_value(
+    symbol: str,
+    sheet_name: str,
+    value_header: str,
+    value: Any | None,
+    masterdata_path: Path,
 ) -> bool:
-    """Upsert a note; an empty note removes its row from the notes worksheet."""
+    """Upsert a symbol value or remove its worksheet row when value is None."""
     normalized_symbol = symbol.strip().upper()
     if not normalized_symbol:
-        raise ValueError("A stock symbol is required to save a note.")
-    normalized_note = note.strip()
+        raise ValueError("A stock symbol is required.")
     if not masterdata_path.is_file():
         raise FileNotFoundError(f"Master-data workbook not found: {masterdata_path}")
 
-    with NOTES_WRITE_LOCK:
+    with MASTERDATA_WRITE_LOCK:
         workbook = load_workbook(masterdata_path)
         try:
-            if NOTES_SHEET_NAME in workbook.sheetnames:
-                worksheet = workbook[NOTES_SHEET_NAME]
+            if sheet_name in workbook.sheetnames:
+                worksheet = workbook[sheet_name]
             else:
-                worksheet = workbook.create_sheet(NOTES_SHEET_NAME)
-                worksheet.append(["Symbol", "Note"])
+                worksheet = workbook.create_sheet(sheet_name)
+                worksheet.append(["Symbol", value_header])
                 worksheet.freeze_panes = "A2"
                 worksheet.auto_filter.ref = "A1:B1"
                 worksheet.column_dimensions["A"].width = 20
-                worksheet.column_dimensions["B"].width = 80
+                worksheet.column_dimensions["B"].width = (
+                    80 if value_header == "Note" else 14
+                )
 
             headers = {
                 str(cell.value).strip().casefold(): cell.column
                 for cell in worksheet[1]
                 if cell.value is not None
             }
-            if "symbol" not in headers or "note" not in headers:
+            value_key = value_header.casefold()
+            if "symbol" not in headers or value_key not in headers:
                 raise ValueError(
-                    f"The '{NOTES_SHEET_NAME}' worksheet must have Symbol and Note columns."
+                    f"The '{sheet_name}' worksheet must have Symbol and "
+                    f"{value_header} columns."
                 )
 
             symbol_column = headers["symbol"]
-            note_column = headers["note"]
+            value_column = headers[value_key]
             matching_rows = [
                 row_number
                 for row_number in range(2, worksheet.max_row + 1)
@@ -153,17 +194,21 @@ def save_stock_note(
             ]
             if len(matching_rows) > 1:
                 raise ValueError(
-                    f"The '{NOTES_SHEET_NAME}' worksheet contains duplicate notes for "
+                    f"The '{sheet_name}' worksheet contains duplicate entries for "
                     f"{normalized_symbol}."
                 )
 
             removed = False
             needs_save = False
-            if normalized_note:
+            if value is not None:
                 if matching_rows:
-                    worksheet.cell(matching_rows[0], note_column).value = normalized_note
+                    value_cell = worksheet.cell(matching_rows[0], value_column)
+                    value_cell.value = value
                 else:
-                    worksheet.append([normalized_symbol, normalized_note])
+                    worksheet.append([normalized_symbol, value])
+                    value_cell = worksheet.cell(worksheet.max_row, value_column)
+                if isinstance(value, str):
+                    value_cell.data_type = "s"
                 needs_save = True
             elif matching_rows:
                 worksheet.delete_rows(matching_rows[0], 1)
@@ -187,6 +232,33 @@ def save_stock_note(
             return removed
         finally:
             workbook.close()
+
+
+def save_stock_note(
+    symbol: str, note: str, masterdata_path: Path = MASTERDATA_PATH
+) -> bool:
+    """Upsert a note; an empty note removes its row from the notes worksheet."""
+    normalized_note = note.strip()
+    return _save_symbol_sheet_value(
+        symbol,
+        NOTES_SHEET_NAME,
+        "Note",
+        normalized_note or None,
+        masterdata_path,
+    )
+
+
+def save_stock_ignore(
+    symbol: str, ignored: bool, masterdata_path: Path = MASTERDATA_PATH
+) -> bool:
+    """Store an ignored symbol or remove it from the ignored worksheet."""
+    return _save_symbol_sheet_value(
+        symbol,
+        IGNORED_SHEET_NAME,
+        "Ignored",
+        True if ignored else None,
+        masterdata_path,
+    )
 
 
 def _normalize_market_caps(data: pd.DataFrame) -> pd.Series:
@@ -410,7 +482,10 @@ def load_industry_lookup(
     """Load symbol-to-industry mappings from every master-data worksheet."""
     with pd.ExcelFile(masterdata_path) as workbook:
         stock_sheets = [
-            sheet for sheet in workbook.sheet_names if sheet != NOTES_SHEET_NAME
+            sheet
+            for sheet in workbook.sheet_names
+            if sheet.casefold()
+            not in {name.casefold() for name in NON_STOCK_SHEET_NAMES}
         ]
         if not stock_sheets:
             return {}
@@ -808,6 +883,24 @@ def update_stock_note(update: StockNoteUpdate) -> dict[str, Any]:
     }
 
 
+@app.post("/api/stock-ignores")
+def update_stock_ignore(update: StockIgnoreUpdate) -> dict[str, Any]:
+    """Persist whether a stock is marked as ignored."""
+    if not update.symbol.strip():
+        raise HTTPException(status_code=422, detail="A stock symbol is required.")
+    try:
+        save_stock_ignore(update.symbol, update.ignored, MASTERDATA_PATH)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not update the master-data workbook: {exc}",
+        ) from exc
+    return {
+        "symbol": update.symbol.strip().upper(),
+        "ignored": update.ignored,
+    }
+
+
 @app.get("/weekly-sector-rankings", response_class=HTMLResponse)
 def weekly_sector_rankings() -> HTMLResponse:
     """Show every sector ranked for each populated week in the latest months."""
@@ -956,6 +1049,7 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
     escaped_month = html.escape(month["label"])
     industry_lookup = load_industry_lookup()
     notes_lookup = load_stock_notes()
+    ignored_symbols = load_stock_ignores()
     weekly_sections = []
     for week in reversed(selected_sector["weekly_stocks"]):
         if not week["symbols"]:
@@ -963,16 +1057,16 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
         stock_rows = []
         for symbol in week["symbols"]:
             escaped_symbol = html.escape(symbol, quote=True)
+            row_class = (
+                "stock-row ignored" if symbol in ignored_symbols else "stock-row"
+            )
             market_cap = week["market_caps"].get(symbol, "")
             escaped_market_cap = html.escape(market_cap)
             saved_note = html.escape(notes_lookup.get(symbol, ""))
-            market_cap_cell = (
-                f"<span class='market-cap-tag'>{escaped_market_cap}</span>"
-                if escaped_market_cap
-                else "<span class='market-cap-missing'>—</span>"
-            )
+            market_cap_cell = escaped_market_cap or "<span class='market-cap-missing'>—</span>"
+            ignore_checked = " checked" if symbol in ignored_symbols else ""
             stock_rows.append(
-                "<tr class='stock-row' data-symbol='"
+                f"<tr class='{row_class}' data-symbol='"
                 f"{escaped_symbol}'>"
                 f"<td class='symbol-code'>{_render_tradingview_link(symbol)}</td>"
                 f"<td class='sector-cell'>{escaped_sector}</td>"
@@ -987,7 +1081,12 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
                 f"{saved_note}</textarea>"
                 "<button class='save-note-button' type='submit'>Save</button>"
                 "<span class='note-status' aria-live='polite'></span>"
-                "</form></td></tr>"
+                "</form></td>"
+                "<td class='ignore-cell'><div class='ignore-control'>"
+                "<label><input class='stock-ignore-input' type='checkbox' "
+                f"data-symbol='{escaped_symbol}'{ignore_checked}> Ignore</label>"
+                "<span class='ignore-status' aria-live='polite'></span>"
+                "</div></td></tr>"
             )
         weekly_sections.append(
             "<section class='week-card'>"
@@ -997,7 +1096,7 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
             "<div class='table-wrap'><table class='week-stock-table'>"
             "<thead><tr><th scope='col'>Symbol</th><th scope='col'>Sector</th>"
             "<th scope='col'>Industry</th><th scope='col'>Market cap</th>"
-            "<th scope='col'>Stock note</th></tr></thead>"
+            "<th scope='col'>Stock note</th><th scope='col'>Ignore</th></tr></thead>"
             f"<tbody>{''.join(stock_rows)}</tbody></table></div></section>"
         )
     weekly_sections_html = "".join(weekly_sections)
@@ -1047,7 +1146,7 @@ h1 {{ margin:6px 0 4px; font-size:clamp(28px,5vw,42px); line-height:1.15;
 .week-card-header span {{ color:var(--muted); font-size:12px; }}
 .table-wrap {{ width:100%; overflow-x:auto; border:1px solid var(--line);
   border-radius:11px; }}
-.week-stock-table {{ width:100%; min-width:980px; border-collapse:collapse; text-align:left; }}
+.week-stock-table {{ width:100%; min-width:1120px; border-collapse:collapse; text-align:left; }}
 .week-stock-table th {{ padding:12px 16px; color:#66728a; background:#f7f8fc;
   font-size:10px; font-weight:800; letter-spacing:.8px; text-transform:uppercase; }}
 .week-stock-table th:first-child {{ position:sticky; left:0; z-index:2; }}
@@ -1059,16 +1158,13 @@ h1 {{ margin:6px 0 4px; font-size:clamp(28px,5vw,42px); line-height:1.15;
   font:750 16px ui-monospace,SFMono-Regular,Menlo,monospace; }}
 .week-stock-table .symbol-code a {{ color:inherit; text-decoration:none; }}
 .week-stock-table .symbol-code a:hover {{ color:#5549cb; text-decoration:underline; }}
-.week-stock-table .sector-cell {{ width:32%; color:#5c55b5; font-weight:650; }}
+.week-stock-table .sector-cell {{ width:27%; color:#5c55b5; font-weight:650; }}
 .week-stock-table .industry-cell {{ width:18%; }}
-.market-cap-cell {{ width:14%; white-space:nowrap; }}
-.market-cap-tag {{ display:inline-flex; padding:5px 9px; border:1px solid #d6d0ff;
-  border-radius:999px; color:#5144b8; background:#f4f2ff; font-size:10px;
-  font-weight:750; }}
+.market-cap-cell {{ width:12%; color:#44516a; white-space:nowrap; }}
 .market-cap-missing {{ color:#9aa3b5; }}
-.note-cell {{ width:33%; min-width:290px; }}
+.note-cell {{ width:29%; min-width:290px; }}
 .stock-note-form {{ display:grid; grid-template-columns:minmax(0,1fr) auto;
-  align-items:start; gap:7px; }}
+  align-items:center; gap:7px; }}
 .stock-note-input {{ min-height:58px; width:100%; resize:vertical; padding:8px 10px;
   border:1px solid #dce2ed; border-radius:9px; outline:none; color:var(--ink);
   background:#fcfdff; font:inherit; font-size:12px; line-height:1.45; }}
@@ -1080,6 +1176,22 @@ h1 {{ margin:6px 0 4px; font-size:clamp(28px,5vw,42px); line-height:1.15;
 .save-note-button:disabled {{ cursor:wait; opacity:.65; }}
 .note-status {{ grid-column:1/-1; min-height:15px; color:#32734a; font-size:10px; }}
 .note-status.error {{ color:#b33d45; }}
+.ignore-cell {{ width:10%; min-width:105px; }}
+.ignore-control {{ display:flex; min-height:58px; flex-direction:column;
+  justify-content:center; align-items:center; gap:3px; }}
+.ignore-control label {{ display:inline-flex; align-items:center; gap:6px;
+  color:#56637a; font-size:11px; font-weight:700; cursor:pointer; }}
+.stock-ignore-input {{ width:15px; height:15px; accent-color:#6558e8; cursor:pointer; }}
+.stock-ignore-input:disabled {{ cursor:wait; }}
+.ignore-status {{ min-height:13px; color:#32734a; font-size:9px; text-align:center; }}
+.ignore-status.error {{ color:#b33d45; }}
+.stock-row.ignored td {{ color:#8892a4; background:#eceff4; }}
+.stock-row.ignored .symbol-code {{ background:#eceff4; }}
+.stock-row.ignored .symbol-code a,.stock-row.ignored .sector-cell {{
+  color:#8892a4; }}
+.stock-row.ignored .market-cap-cell,.stock-row.ignored .industry-cell {{
+  color:#8892a4; }}
+.stock-row.ignored .stock-note-input {{ color:#8892a4; background:#f1f3f6; }}
 .stock-row[hidden] {{ display:none; }}
 .no-results {{ display:none; padding:28px; border:1px dashed #d9deea;
   border-radius:12px; color:var(--muted); background:white; text-align:center; }}
@@ -1107,7 +1219,8 @@ placeholder="Search symbols..." aria-label="Search stock symbols"></section>
 <section id="week-grid" class="week-grid" aria-label="Weekly stocks in {escaped_sector}, {escaped_month}">
 {weekly_sections_html}</section>
 <p id="no-results" class="no-results">No matching stocks found.</p>
-<footer class="detail-footer">This list is based on the stock selection data for this month and sector.</footer>
+<footer class="detail-footer">Notes are stored in the Stock Notes worksheet; ignored symbols
+are stored separately in the Ignored Stocks worksheet. Clear a note and save to remove it.</footer>
 </main>
 <script>
 const search = document.getElementById("stock-search");
@@ -1153,6 +1266,37 @@ for (const form of document.querySelectorAll(".stock-note-form")) {{
       status.classList.add("error");
     }} finally {{
       button.disabled = false;
+    }}
+  }});
+}}
+
+for (const checkbox of document.querySelectorAll(".stock-ignore-input")) {{
+  checkbox.addEventListener("change", async () => {{
+    const row = checkbox.closest(".stock-row");
+    const status = row.querySelector(".ignore-status");
+    const ignored = checkbox.checked;
+    status.textContent = "Saving...";
+    status.classList.remove("error");
+    checkbox.disabled = true;
+    try {{
+      const response = await fetch("/api/stock-ignores", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{
+          symbol: checkbox.dataset.symbol,
+          ignored
+        }})
+      }});
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || "Ignore state could not be saved.");
+      row.classList.toggle("ignored", result.ignored);
+      status.textContent = result.ignored ? "Ignored" : "Restored";
+    }} catch (error) {{
+      checkbox.checked = !ignored;
+      status.textContent = `Save failed: ${{error.message}}`;
+      status.classList.add("error");
+    }} finally {{
+      checkbox.disabled = false;
     }}
   }});
 }}
