@@ -68,8 +68,11 @@ Stock notes are stored in a dedicated `Stock Notes` worksheet in
 listed in its sector worksheets. Click **Save** for a note; saving an empty
 note removes that symbol's note entry. The **Ignore** checkbox immediately
 grays out the row and stores that symbol in a separate `Ignored Stocks`
-worksheet; unchecking it removes the entry. Symbol codes use larger, readable
-text, with horizontal table scrolling on narrow screens.
+worksheet; unchecking it removes the entry. The mutually exclusive **Invest**
+checkbox stores invested symbols in an `Invested Stocks` worksheet and moves
+them to the top of each weekly stock grid; ignored symbols appear at the bottom.
+Symbol codes use larger, readable text, with horizontal table scrolling on
+narrow screens.
 
 The main dashboard links to **Weekly Sector Rankings**, which ranks every
 classified sector by distinct stocks for each populated week in those same

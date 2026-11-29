@@ -35,7 +35,12 @@ MASTERDATA_PATH = (
 REQUIRED_COLUMNS = {"Date", "Symbol", "Sector"}
 NOTES_SHEET_NAME = "Stock Notes"
 IGNORED_SHEET_NAME = "Ignored Stocks"
-NON_STOCK_SHEET_NAMES = {NOTES_SHEET_NAME, IGNORED_SHEET_NAME}
+INVESTED_SHEET_NAME = "Invested Stocks"
+NON_STOCK_SHEET_NAMES = {
+    NOTES_SHEET_NAME,
+    IGNORED_SHEET_NAME,
+    INVESTED_SHEET_NAME,
+}
 MARKET_CAP_LABELS = {
     "largecap": "Large Cap",
     "midcap": "Mid Cap",
@@ -54,6 +59,11 @@ class StockNoteUpdate(BaseModel):
 class StockIgnoreUpdate(BaseModel):
     symbol: str
     ignored: bool
+
+
+class StockInvestUpdate(BaseModel):
+    symbol: str
+    invested: bool
 
 
 def _render_tradingview_link(
@@ -141,12 +151,93 @@ def load_stock_ignores(masterdata_path: Path = MASTERDATA_PATH) -> set[str]:
     }
 
 
+def load_stock_investments(masterdata_path: Path = MASTERDATA_PATH) -> set[str]:
+    """Load invested symbols from the optional Invested Stocks worksheet."""
+    values = _load_symbol_sheet_values(
+        masterdata_path, INVESTED_SHEET_NAME, "Invested"
+    )
+    return {
+        symbol
+        for symbol, value in values.items()
+        if value is True or str(value).strip().casefold() in {"true", "1", "yes"}
+    }
+
+
+def _set_symbol_sheet_value(
+    workbook: Any,
+    symbol: str,
+    sheet_name: str,
+    value_header: str,
+    value: Any | None,
+) -> tuple[bool, bool]:
+    """Update one symbol worksheet and report whether it changed or was removed."""
+    if sheet_name in workbook.sheetnames:
+        worksheet = workbook[sheet_name]
+    elif value is None:
+        return False, False
+    else:
+        worksheet = workbook.create_sheet(sheet_name)
+        worksheet.append(["Symbol", value_header])
+        worksheet.freeze_panes = "A2"
+        worksheet.auto_filter.ref = "A1:B1"
+        worksheet.column_dimensions["A"].width = 20
+        worksheet.column_dimensions["B"].width = (
+            80 if value_header == "Note" else 14
+        )
+
+    headers = {
+        str(cell.value).strip().casefold(): cell.column
+        for cell in worksheet[1]
+        if cell.value is not None
+    }
+    value_key = value_header.casefold()
+    if "symbol" not in headers or value_key not in headers:
+        raise ValueError(
+            f"The '{sheet_name}' worksheet must have Symbol and "
+            f"{value_header} columns."
+        )
+
+    symbol_column = headers["symbol"]
+    value_column = headers[value_key]
+    matching_rows = [
+        row_number
+        for row_number in range(2, worksheet.max_row + 1)
+        if str(worksheet.cell(row_number, symbol_column).value or "")
+        .strip()
+        .upper()
+        == symbol
+    ]
+    if len(matching_rows) > 1:
+        raise ValueError(
+            f"The '{sheet_name}' worksheet contains duplicate entries for {symbol}."
+        )
+
+    if value is None:
+        if matching_rows:
+            worksheet.delete_rows(matching_rows[0], 1)
+            return True, True
+        return False, False
+
+    if matching_rows:
+        value_cell = worksheet.cell(matching_rows[0], value_column)
+        changed = value_cell.value != value
+        value_cell.value = value
+    else:
+        worksheet.append([symbol, value])
+        value_cell = worksheet.cell(worksheet.max_row, value_column)
+        changed = True
+    if isinstance(value, str):
+        value_cell.data_type = "s"
+    return changed, False
+
+
 def _save_symbol_sheet_value(
     symbol: str,
     sheet_name: str,
     value_header: str,
     value: Any | None,
     masterdata_path: Path,
+    remove_from: tuple[str, str] | None = None,
 ) -> bool:
     """Upsert a symbol value or remove its worksheet row when value is None."""
     normalized_symbol = symbol.strip().upper()
@@ -158,62 +249,22 @@ def _save_symbol_sheet_value(
     with MASTERDATA_WRITE_LOCK:
         workbook = load_workbook(masterdata_path)
         try:
-            if sheet_name in workbook.sheetnames:
-                worksheet = workbook[sheet_name]
-            else:
-                worksheet = workbook.create_sheet(sheet_name)
-                worksheet.append(["Symbol", value_header])
-                worksheet.freeze_panes = "A2"
-                worksheet.auto_filter.ref = "A1:B1"
-                worksheet.column_dimensions["A"].width = 20
-                worksheet.column_dimensions["B"].width = (
-                    80 if value_header == "Note" else 14
+            needs_save, removed = _set_symbol_sheet_value(
+                workbook,
+                normalized_symbol,
+                sheet_name,
+                value_header,
+                value,
+            )
+            if value is not None and remove_from:
+                other_changed, _ = _set_symbol_sheet_value(
+                    workbook,
+                    normalized_symbol,
+                    remove_from[0],
+                    remove_from[1],
+                    None,
                 )
-
-            headers = {
-                str(cell.value).strip().casefold(): cell.column
-                for cell in worksheet[1]
-                if cell.value is not None
-            }
-            value_key = value_header.casefold()
-            if "symbol" not in headers or value_key not in headers:
-                raise ValueError(
-                    f"The '{sheet_name}' worksheet must have Symbol and "
-                    f"{value_header} columns."
-                )
-
-            symbol_column = headers["symbol"]
-            value_column = headers[value_key]
-            matching_rows = [
-                row_number
-                for row_number in range(2, worksheet.max_row + 1)
-                if str(worksheet.cell(row_number, symbol_column).value or "")
-                .strip()
-                .upper()
-                == normalized_symbol
-            ]
-            if len(matching_rows) > 1:
-                raise ValueError(
-                    f"The '{sheet_name}' worksheet contains duplicate entries for "
-                    f"{normalized_symbol}."
-                )
-
-            removed = False
-            needs_save = False
-            if value is not None:
-                if matching_rows:
-                    value_cell = worksheet.cell(matching_rows[0], value_column)
-                    value_cell.value = value
-                else:
-                    worksheet.append([normalized_symbol, value])
-                    value_cell = worksheet.cell(worksheet.max_row, value_column)
-                if isinstance(value, str):
-                    value_cell.data_type = "s"
-                needs_save = True
-            elif matching_rows:
-                worksheet.delete_rows(matching_rows[0], 1)
-                removed = True
-                needs_save = True
+                needs_save = needs_save or other_changed
 
             if needs_save:
                 with tempfile.NamedTemporaryFile(
@@ -251,13 +302,28 @@ def save_stock_note(
 def save_stock_ignore(
     symbol: str, ignored: bool, masterdata_path: Path = MASTERDATA_PATH
 ) -> bool:
-    """Store an ignored symbol or remove it from the ignored worksheet."""
+    """Store an ignored symbol, clearing invest status when enabling it."""
     return _save_symbol_sheet_value(
         symbol,
         IGNORED_SHEET_NAME,
         "Ignored",
         True if ignored else None,
         masterdata_path,
+        remove_from=(INVESTED_SHEET_NAME, "Invested"),
+    )
+
+
+def save_stock_investment(
+    symbol: str, invested: bool, masterdata_path: Path = MASTERDATA_PATH
+) -> bool:
+    """Store an invested symbol, clearing ignore status when enabling it."""
+    return _save_symbol_sheet_value(
+        symbol,
+        INVESTED_SHEET_NAME,
+        "Invested",
+        True if invested else None,
+        masterdata_path,
+        remove_from=(IGNORED_SHEET_NAME, "Ignored"),
     )
 
 
@@ -890,14 +956,40 @@ def update_stock_ignore(update: StockIgnoreUpdate) -> dict[str, Any]:
         raise HTTPException(status_code=422, detail="A stock symbol is required.")
     try:
         save_stock_ignore(update.symbol, update.ignored, MASTERDATA_PATH)
+        symbol = update.symbol.strip().upper()
+        ignored = symbol in load_stock_ignores(MASTERDATA_PATH)
+        invested = symbol in load_stock_investments(MASTERDATA_PATH)
     except (OSError, ValueError) as exc:
         raise HTTPException(
             status_code=500,
             detail=f"Could not update the master-data workbook: {exc}",
         ) from exc
     return {
-        "symbol": update.symbol.strip().upper(),
-        "ignored": update.ignored,
+        "symbol": symbol,
+        "ignored": ignored,
+        "invested": invested,
+    }
+
+
+@app.post("/api/stock-investments")
+def update_stock_investment(update: StockInvestUpdate) -> dict[str, Any]:
+    """Persist whether a stock is marked as an investment."""
+    if not update.symbol.strip():
+        raise HTTPException(status_code=422, detail="A stock symbol is required.")
+    try:
+        save_stock_investment(update.symbol, update.invested, MASTERDATA_PATH)
+        symbol = update.symbol.strip().upper()
+        ignored = symbol in load_stock_ignores(MASTERDATA_PATH)
+        invested = symbol in load_stock_investments(MASTERDATA_PATH)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not update the master-data workbook: {exc}",
+        ) from exc
+    return {
+        "symbol": symbol,
+        "ignored": ignored,
+        "invested": invested,
     }
 
 
@@ -1050,21 +1142,37 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
     industry_lookup = load_industry_lookup()
     notes_lookup = load_stock_notes()
     ignored_symbols = load_stock_ignores()
+    invested_symbols = load_stock_investments()
     weekly_sections = []
     for week in reversed(selected_sector["weekly_stocks"]):
         if not week["symbols"]:
             continue
         stock_rows = []
-        for symbol in week["symbols"]:
+        ordered_symbols = sorted(
+            week["symbols"],
+            key=lambda symbol: (
+                0 if symbol in invested_symbols else (
+                    2 if symbol in ignored_symbols else 1
+                ),
+                symbol,
+            ),
+        )
+        for symbol in ordered_symbols:
             escaped_symbol = html.escape(symbol, quote=True)
-            row_class = (
-                "stock-row ignored" if symbol in ignored_symbols else "stock-row"
-            )
+            status_classes = []
+            if symbol in ignored_symbols:
+                status_classes.append("ignored")
+            if symbol in invested_symbols:
+                status_classes.append("invested")
+            row_class = "stock-row"
+            if status_classes:
+                row_class += " " + " ".join(status_classes)
             market_cap = week["market_caps"].get(symbol, "")
             escaped_market_cap = html.escape(market_cap)
             saved_note = html.escape(notes_lookup.get(symbol, ""))
             market_cap_cell = escaped_market_cap or "<span class='market-cap-missing'>—</span>"
             ignore_checked = " checked" if symbol in ignored_symbols else ""
+            invest_checked = " checked" if symbol in invested_symbols else ""
             stock_rows.append(
                 f"<tr class='{row_class}' data-symbol='"
                 f"{escaped_symbol}'>"
@@ -1075,7 +1183,7 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
                 f"<td class='market-cap-cell'>{market_cap_cell}</td>"
                 "<td class='note-cell'><form class='stock-note-form' "
                 f"data-symbol='{escaped_symbol}'>"
-                f"<textarea class='stock-note-input' rows='2' "
+                f"<textarea class='stock-note-input' rows='1' "
                 f"aria-label='Stock note for {escaped_symbol}' "
                 "placeholder='Add a note; save blank to remove'>"
                 f"{saved_note}</textarea>"
@@ -1086,17 +1194,46 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
                 "<label><input class='stock-ignore-input' type='checkbox' "
                 f"data-symbol='{escaped_symbol}'{ignore_checked}> Ignore</label>"
                 "<span class='ignore-status' aria-live='polite'></span>"
+                "</div></td>"
+                "<td class='invest-cell'><div class='invest-control'>"
+                "<label><input class='stock-invest-input' type='checkbox' "
+                f"data-symbol='{escaped_symbol}'{invest_checked}> Invest</label>"
+                "<span class='invest-status' aria-live='polite'></span>"
                 "</div></td></tr>"
             )
+        market_cap_counts = {
+            label: sum(
+                market_cap == label
+                for market_cap in week["market_caps"].values()
+            )
+            for label in MARKET_CAP_LABELS.values()
+        }
+        market_cap_badges = "".join(
+            "<span class='week-cap-count "
+            f"{css_class}' title='{label}: {market_cap_counts[label]:,} "
+            f"{'stock' if market_cap_counts[label] == 1 else 'stocks'}'>"
+            f"<span>{short_label}</span>"
+            f"<strong>{market_cap_counts[label]:,}</strong></span>"
+            for label, short_label, css_class in (
+                ("Large Cap", "Large", "large-cap"),
+                ("Mid Cap", "Mid", "mid-cap"),
+                ("Small Cap", "Small", "small-cap"),
+            )
+        )
         weekly_sections.append(
             "<section class='week-card'>"
-            f"<header class='week-card-header'><strong>{week['label']}</strong>"
-            f"<span>{html.escape(week['date_range'])} · "
+            "<header class='week-card-header'><div class='week-heading-main'>"
+            f"<strong>{week['label']}</strong>"
+            f"<div class='week-market-caps' aria-label='Market-cap counts for "
+            f"{html.escape(week['label'], quote=True)}'>{market_cap_badges}</div>"
+            "</div>"
+            f"<span class='week-date-summary'>{html.escape(week['date_range'])} · "
             f"{week['stock_count']} stocks</span></header>"
             "<div class='table-wrap'><table class='week-stock-table'>"
             "<thead><tr><th scope='col'>Symbol</th><th scope='col'>Sector</th>"
             "<th scope='col'>Industry</th><th scope='col'>Market cap</th>"
-            "<th scope='col'>Stock note</th><th scope='col'>Ignore</th></tr></thead>"
+            "<th scope='col'>Stock note</th><th scope='col'>Ignore</th>"
+            "<th scope='col'>Invest</th></tr></thead>"
             f"<tbody>{''.join(stock_rows)}</tbody></table></div></section>"
         )
     weekly_sections_html = "".join(weekly_sections)
@@ -1141,50 +1278,71 @@ h1 {{ margin:6px 0 4px; font-size:clamp(28px,5vw,42px); line-height:1.15;
   background:white; box-shadow:0 5px 16px #25334b0a; }}
 .week-card[hidden] {{ display:none; }}
 .week-card-header {{ display:flex; justify-content:space-between; align-items:center;
-  gap:10px; margin-bottom:13px; }}
-.week-card-header strong {{ color:#293750; font-size:15px; }}
-.week-card-header span {{ color:var(--muted); font-size:12px; }}
+  flex-wrap:wrap; gap:10px; margin-bottom:13px; }}
+.week-heading-main {{ display:flex; align-items:center; flex-wrap:wrap; gap:10px; }}
+.week-heading-main>strong {{ color:#293750; font-size:15px; }}
+.week-date-summary {{ color:var(--muted); font-size:12px; }}
+.week-market-caps {{ display:flex; flex-wrap:wrap; gap:5px; }}
+.week-cap-count {{ display:inline-flex; align-items:center; gap:4px;
+  padding:3px 7px; border:1px solid #e0e5ee; border-radius:999px;
+  color:#56637a; background:#f8f9fc; font-size:9px; line-height:1.2;
+  white-space:nowrap; }}
+.week-cap-count strong {{ font-size:10px; }}
+.week-cap-count.large-cap {{ border-color:#d6d0ff; color:#5144b8; background:#f4f2ff; }}
+.week-cap-count.mid-cap {{ border-color:#cce3f6; color:#28638b; background:#f0f8ff; }}
+.week-cap-count.small-cap {{ border-color:#cee8d8; color:#32734a; background:#f1faf4; }}
 .table-wrap {{ width:100%; overflow-x:auto; border:1px solid var(--line);
   border-radius:11px; }}
-.week-stock-table {{ width:100%; min-width:1120px; border-collapse:collapse; text-align:left; }}
+.week-stock-table {{ width:100%; min-width:1240px; table-layout:fixed;
+  border-collapse:collapse; text-align:left; }}
 .week-stock-table th {{ padding:12px 16px; color:#66728a; background:#f7f8fc;
   font-size:10px; font-weight:800; letter-spacing:.8px; text-transform:uppercase; }}
+.week-stock-table th:nth-child(1) {{ width:14%; }}
+.week-stock-table th:nth-child(2) {{ width:15%; }}
+.week-stock-table th:nth-child(3) {{ width:12%; }}
+.week-stock-table th:nth-child(4) {{ width:9%; }}
+.week-stock-table th:nth-child(5) {{ width:36%; }}
+.week-stock-table th:nth-child(6),.week-stock-table th:nth-child(7) {{ width:7%; }}
 .week-stock-table th:first-child {{ position:sticky; left:0; z-index:2; }}
-.week-stock-table td {{ padding:11px 16px; border-top:1px solid #edf0f5;
-  color:#44516a; font-size:13px; }}
+.week-stock-table td {{ padding:5px 10px; border-top:1px solid #edf0f5;
+  color:#44516a; font-size:13px; vertical-align:middle; }}
 .week-stock-table tbody tr:hover {{ background:#fafaff; }}
-.week-stock-table .symbol-code {{ width:25%; color:#25334b;
+.week-stock-table .symbol-code {{ width:14%; color:#25334b;
   position:sticky; left:0; z-index:1; background:white;
   font:750 16px ui-monospace,SFMono-Regular,Menlo,monospace; }}
 .week-stock-table .symbol-code a {{ color:inherit; text-decoration:none; }}
 .week-stock-table .symbol-code a:hover {{ color:#5549cb; text-decoration:underline; }}
-.week-stock-table .sector-cell {{ width:27%; color:#5c55b5; font-weight:650; }}
-.week-stock-table .industry-cell {{ width:18%; }}
-.market-cap-cell {{ width:12%; color:#44516a; white-space:nowrap; }}
+.week-stock-table .sector-cell {{ width:15%; color:#5c55b5; font-weight:650; }}
+.week-stock-table .industry-cell {{ width:12%; }}
+.market-cap-cell {{ width:9%; color:#44516a; white-space:nowrap; }}
 .market-cap-missing {{ color:#9aa3b5; }}
-.note-cell {{ width:29%; min-width:290px; }}
+.note-cell {{ width:36%; min-width:360px; }}
 .stock-note-form {{ display:grid; grid-template-columns:minmax(0,1fr) auto;
-  align-items:center; gap:7px; }}
-.stock-note-input {{ min-height:58px; width:100%; resize:vertical; padding:8px 10px;
+  align-items:center; gap:5px; }}
+.stock-note-input {{ min-height:38px; width:100%; resize:vertical; padding:5px 8px;
   border:1px solid #dce2ed; border-radius:9px; outline:none; color:var(--ink);
-  background:#fcfdff; font:inherit; font-size:12px; line-height:1.45; }}
+  background:#fcfdff; font:inherit; font-size:12px; line-height:1.35; }}
 .stock-note-input:focus {{ border-color:#9c94ef; box-shadow:0 0 0 3px #7569ed1c; }}
-.save-note-button {{ padding:8px 10px; border:1px solid #c9c4f4;
+.save-note-button {{ padding:6px 8px; border:1px solid #c9c4f4;
   border-radius:8px; color:#5148b5; background:#f7f6ff; font:inherit;
   font-size:10px; font-weight:700; cursor:pointer; }}
 .save-note-button:hover {{ border-color:#9289ed; background:#eeecff; }}
 .save-note-button:disabled {{ cursor:wait; opacity:.65; }}
-.note-status {{ grid-column:1/-1; min-height:15px; color:#32734a; font-size:10px; }}
+.note-status {{ grid-column:1/-1; min-height:11px; color:#32734a; font-size:9px; }}
+.note-status:empty {{ display:none; }}
 .note-status.error {{ color:#b33d45; }}
-.ignore-cell {{ width:10%; min-width:105px; }}
-.ignore-control {{ display:flex; min-height:58px; flex-direction:column;
-  justify-content:center; align-items:center; gap:3px; }}
-.ignore-control label {{ display:inline-flex; align-items:center; gap:6px;
+.ignore-cell,.invest-cell {{ width:7%; min-width:84px; }}
+.ignore-control,.invest-control {{ position:relative; display:flex; min-height:38px;
+  flex-direction:column; justify-content:center; align-items:center; }}
+.ignore-control label,.invest-control label {{ display:inline-flex; align-items:center; gap:6px;
   color:#56637a; font-size:11px; font-weight:700; cursor:pointer; }}
-.stock-ignore-input {{ width:15px; height:15px; accent-color:#6558e8; cursor:pointer; }}
-.stock-ignore-input:disabled {{ cursor:wait; }}
-.ignore-status {{ min-height:13px; color:#32734a; font-size:9px; text-align:center; }}
-.ignore-status.error {{ color:#b33d45; }}
+.stock-ignore-input,.stock-invest-input {{ width:15px; height:15px;
+  accent-color:#6558e8; cursor:pointer; }}
+.stock-invest-input {{ accent-color:#318354; }}
+.stock-ignore-input:disabled,.stock-invest-input:disabled {{ cursor:wait; }}
+.ignore-status,.invest-status {{ position:absolute; right:0; bottom:0; left:0;
+  height:11px; color:#32734a; font-size:9px; line-height:11px; text-align:center; }}
+.ignore-status.error,.invest-status.error {{ color:#b33d45; }}
 .stock-row.ignored td {{ color:#8892a4; background:#eceff4; }}
 .stock-row.ignored .symbol-code {{ background:#eceff4; }}
 .stock-row.ignored .symbol-code a,.stock-row.ignored .sector-cell {{
@@ -1192,6 +1350,11 @@ h1 {{ margin:6px 0 4px; font-size:clamp(28px,5vw,42px); line-height:1.15;
 .stock-row.ignored .market-cap-cell,.stock-row.ignored .industry-cell {{
   color:#8892a4; }}
 .stock-row.ignored .stock-note-input {{ color:#8892a4; background:#f1f3f6; }}
+.stock-row.invested td {{ background:#f1faf4; }}
+.stock-row.invested .symbol-code {{ background:#f1faf4; }}
+.stock-row.invested .symbol-code a,.stock-row.invested .sector-cell {{
+  color:#32734a; }}
+.stock-row.invested .stock-note-input {{ background:#fbfefc; }}
 .stock-row[hidden] {{ display:none; }}
 .no-results {{ display:none; padding:28px; border:1px dashed #d9deea;
   border-radius:12px; color:var(--muted); background:white; text-align:center; }}
@@ -1202,7 +1365,7 @@ h1 {{ margin:6px 0 4px; font-size:clamp(28px,5vw,42px); line-height:1.15;
   .detail-count {{ width:100%; text-align:left; }} .stock-toolbar {{ align-items:stretch;
   flex-direction:column; }} .stock-search {{ width:100%; }}
   .week-card {{ padding:13px 10px; }} .week-stock-table th,
-  .week-stock-table td {{ padding:10px 8px; font-size:11px; }}
+  .week-stock-table td {{ padding:5px 8px; font-size:11px; }}
   .week-stock-table .symbol-code {{ font-size:15px; }} }}
 </style></head>
 <body><main class="detail-shell">
@@ -1219,8 +1382,9 @@ placeholder="Search symbols..." aria-label="Search stock symbols"></section>
 <section id="week-grid" class="week-grid" aria-label="Weekly stocks in {escaped_sector}, {escaped_month}">
 {weekly_sections_html}</section>
 <p id="no-results" class="no-results">No matching stocks found.</p>
-<footer class="detail-footer">Notes are stored in the Stock Notes worksheet; ignored symbols
-are stored separately in the Ignored Stocks worksheet. Clear a note and save to remove it.</footer>
+<footer class="detail-footer">Notes, ignored stocks, and invested stocks are stored in the
+Stock Notes, Ignored Stocks, and Invested Stocks worksheets. Ignore and Invest are mutually
+exclusive; clear a note and save to remove it.</footer>
 </main>
 <script>
 const search = document.getElementById("stock-search");
@@ -1270,34 +1434,55 @@ for (const form of document.querySelectorAll(".stock-note-form")) {{
   }});
 }}
 
-for (const checkbox of document.querySelectorAll(".stock-ignore-input")) {{
-  checkbox.addEventListener("change", async () => {{
+async function saveStockStatus(checkbox, statusClass, endpoint, payloadKey, successText) {{
     const row = checkbox.closest(".stock-row");
-    const status = row.querySelector(".ignore-status");
-    const ignored = checkbox.checked;
+    const ignoreCheckbox = row.querySelector(".stock-ignore-input");
+    const investCheckbox = row.querySelector(".stock-invest-input");
+    const status = row.querySelector(statusClass);
+    const checked = checkbox.checked;
     status.textContent = "Saving...";
     status.classList.remove("error");
-    checkbox.disabled = true;
+    ignoreCheckbox.disabled = true;
+    investCheckbox.disabled = true;
     try {{
-      const response = await fetch("/api/stock-ignores", {{
+      const response = await fetch(endpoint, {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
         body: JSON.stringify({{
           symbol: checkbox.dataset.symbol,
-          ignored
+          [payloadKey]: checked
         }})
       }});
       const result = await response.json();
-      if (!response.ok) throw new Error(result.detail || "Ignore state could not be saved.");
+      if (!response.ok) throw new Error(result.detail || "Stock status could not be saved.");
+      ignoreCheckbox.checked = result.ignored;
+      investCheckbox.checked = result.invested;
       row.classList.toggle("ignored", result.ignored);
-      status.textContent = result.ignored ? "Ignored" : "Restored";
+      row.classList.toggle("invested", result.invested);
+      status.textContent = result[payloadKey] ? successText : "Status removed";
     }} catch (error) {{
-      checkbox.checked = !ignored;
+      checkbox.checked = !checked;
       status.textContent = `Save failed: ${{error.message}}`;
       status.classList.add("error");
     }} finally {{
-      checkbox.disabled = false;
+      ignoreCheckbox.disabled = false;
+      investCheckbox.disabled = false;
     }}
+}}
+
+for (const checkbox of document.querySelectorAll(".stock-ignore-input")) {{
+  checkbox.addEventListener("change", async () => {{
+    await saveStockStatus(
+      checkbox, ".ignore-status", "/api/stock-ignores", "ignored", "Ignored"
+    );
+  }});
+}}
+
+for (const checkbox of document.querySelectorAll(".stock-invest-input")) {{
+  checkbox.addEventListener("change", async () => {{
+    await saveStockStatus(
+      checkbox, ".invest-status", "/api/stock-investments", "invested", "Invested"
+    );
   }});
 }}
 </script></body></html>"""
