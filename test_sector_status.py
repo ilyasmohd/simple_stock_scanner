@@ -9,12 +9,18 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fastapi import HTTPException
+from openpyxl import Workbook, load_workbook
 
 from sector_status import (
     _render_month,
     build_sector_summary,
     home,
+    load_industry_lookup,
+    load_stock_notes,
+    save_stock_note,
     sector_detail,
+    StockNoteUpdate,
+    update_stock_note,
     weekly_sector_rankings,
 )
 
@@ -29,23 +35,26 @@ class BuildSectorSummaryTests(unittest.TestCase):
 
     def write_csv(self, rows: list[dict[str, str]]) -> None:
         with self.csv_path.open("w", newline="", encoding="utf-8") as csv_file:
-            writer = csv.DictWriter(csv_file, fieldnames=["Date", "Symbol", "Sector"])
+            writer = csv.DictWriter(
+                csv_file,
+                fieldnames=["Date", "Symbol", "Marketcapname", "Sector"],
+            )
             writer.writeheader()
             writer.writerows(rows)
 
     def test_ranks_distinct_stocks_and_includes_empty_months(self) -> None:
         self.write_csv(
             [
-                {"Date": "05-09-2026 9:30 pm", "Symbol": "aaa", "Sector": "Technology"},
-                {"Date": "06-09-2026 9:30 pm", "Symbol": "AAA", "Sector": "Technology"},
-                {"Date": "07-09-2026 9:30 pm", "Symbol": "BBB", "Sector": "Technology"},
-                {"Date": "08-09-2026 9:30 pm", "Symbol": "CCC", "Sector": "Healthcare"},
-                {"Date": "01-11-2026 9:30 pm", "Symbol": "GGG", "Sector": "Healthcare"},
-                {"Date": "03-11-2026 9:30 pm", "Symbol": "DDD", "Sector": "Healthcare"},
-                {"Date": "04-11-2026 9:30 pm", "Symbol": "EEE", "Sector": "Healthcare"},
-                {"Date": "05-11-2026 9:30 pm", "Symbol": "FFF", "Sector": "Technology"},
-                {"Date": "08-11-2026 9:30 pm", "Symbol": "HHH", "Sector": "Healthcare"},
-                {"Date": "09-11-2026 9:30 pm", "Symbol": "III", "Sector": "Healthcare"},
+                {"Date": "05-09-2026 9:30 pm", "Symbol": "aaa", "Marketcapname": "Largecap", "Sector": "Technology"},
+                {"Date": "06-09-2026 9:30 pm", "Symbol": "AAA", "Marketcapname": "Largecap", "Sector": "Technology"},
+                {"Date": "07-09-2026 9:30 pm", "Symbol": "BBB", "Marketcapname": "Midcap", "Sector": "Technology"},
+                {"Date": "08-09-2026 9:30 pm", "Symbol": "CCC", "Marketcapname": "Smallcap", "Sector": "Healthcare"},
+                {"Date": "01-11-2026 9:30 pm", "Symbol": "GGG", "Marketcapname": "Smallcap", "Sector": "Healthcare"},
+                {"Date": "03-11-2026 9:30 pm", "Symbol": "DDD", "Marketcapname": "Largecap", "Sector": "Healthcare"},
+                {"Date": "04-11-2026 9:30 pm", "Symbol": "EEE", "Marketcapname": "Largecap", "Sector": "Healthcare"},
+                {"Date": "05-11-2026 9:30 pm", "Symbol": "FFF", "Marketcapname": "Midcap", "Sector": "Technology"},
+                {"Date": "08-11-2026 9:30 pm", "Symbol": "HHH", "Marketcapname": "Smallcap", "Sector": "Healthcare"},
+                {"Date": "09-11-2026 9:30 pm", "Symbol": "III", "Marketcapname": "Largecap", "Sector": "Healthcare"},
             ]
         )
 
@@ -70,12 +79,22 @@ class BuildSectorSummaryTests(unittest.TestCase):
                     "name": "Healthcare",
                     "stock_count": 1,
                     "share": 50.0,
+                    "market_caps": {
+                        "Large Cap": 0,
+                        "Mid Cap": 0,
+                        "Small Cap": 1,
+                    },
                 },
                 {
                     "rank": 2,
                     "name": "Technology",
                     "stock_count": 1,
                     "share": 50.0,
+                    "market_caps": {
+                        "Large Cap": 0,
+                        "Mid Cap": 1,
+                        "Small Cap": 0,
+                    },
                 },
             ],
         )
@@ -106,6 +125,18 @@ class BuildSectorSummaryTests(unittest.TestCase):
             ],
             [("Healthcare", 3), ("Technology", 1)],
         )
+        self.assertEqual(
+            november_week_two["sectors"][0]["market_caps"],
+            {"Large Cap": 2, "Mid Cap": 0, "Small Cap": 1},
+        )
+        self.assertEqual(
+            november_week_two["sectors"][1]["market_caps"],
+            {"Large Cap": 0, "Mid Cap": 1, "Small Cap": 0},
+        )
+        self.assertEqual(
+            november["sectors"][0]["weekly_stocks"][1]["market_caps"]["DDD"],
+            "Large Cap",
+        )
 
         november_healthcare = november["sectors"][0]["weekly_stocks"]
         self.assertEqual(november_healthcare[0]["date_range"], "Nov 1")
@@ -123,7 +154,8 @@ class BuildSectorSummaryTests(unittest.TestCase):
         self.assertIn(
             "<a class='ticker-chip' href='https://www.tradingview.com/chart/"
             "?symbol=NSE%3AAAA' target='_blank' rel='noopener noreferrer' "
-            "aria-label='Open AAA chart on TradingView'>AAA</a>",
+            "aria-label='Open AAA chart on TradingView'>AAA"
+            "<span class='ticker-market-cap'>Large Cap</span></a>",
             september_card,
         )
         self.assertIn(
@@ -147,6 +179,12 @@ class BuildSectorSummaryTests(unittest.TestCase):
         weekly_html = weekly_page.body.decode()
         self.assertIn("Weekly Sector Rankings", weekly_html)
         self.assertIn("Relative size", weekly_html)
+        self.assertIn("Sector and market-cap mix", weekly_html)
+        self.assertIn(
+            "<span class='market-cap-badge large-cap'><span>Large</span>"
+            "<strong>2</strong></span>",
+            weekly_html,
+        )
         self.assertIn("Healthcare", weekly_html)
         self.assertLess(
             weekly_html.index("weekly-month-2026-11"),
@@ -162,6 +200,10 @@ class BuildSectorSummaryTests(unittest.TestCase):
             patch(
                 "sector_status.load_industry_lookup",
                 return_value={"FFF": "Pharmaceuticals"},
+            ),
+            patch(
+                "sector_status.load_stock_notes",
+                return_value={"FFF": "Review earnings before entry."},
             ),
         ):
             september_page = sector_detail("2026-09", "Technology")
@@ -182,6 +224,12 @@ class BuildSectorSummaryTests(unittest.TestCase):
         self.assertIn("<th scope='col'>Symbol</th>", november_html)
         self.assertIn("<th scope='col'>Sector</th>", november_html)
         self.assertIn("<th scope='col'>Industry</th>", november_html)
+        self.assertIn("<th scope='col'>Market cap</th>", november_html)
+        self.assertIn("<th scope='col'>Stock note</th>", november_html)
+        self.assertIn("<span class='market-cap-tag'>Mid Cap</span>", november_html)
+        self.assertIn(
+            ">Review earnings before entry.</textarea>", november_html
+        )
         self.assertIn(
             "<td class='symbol-code'><a href='https://www.tradingview.com/"
             "chart/?symbol=NSE%3AFFF' target='_blank' rel='noopener noreferrer' "
@@ -209,6 +257,7 @@ class BuildSectorSummaryTests(unittest.TestCase):
             with self.assertRaises(HTTPException) as error:
                 sector_detail("2026-10", "Technology")
         self.assertEqual(error.exception.status_code, 404)
+
 
     def test_rejects_invalid_dates_instead_of_silently_dropping_rows(self) -> None:
         self.write_csv(
@@ -272,6 +321,67 @@ class BuildSectorSummaryTests(unittest.TestCase):
         self.assertNotIn("NIFTY50", page.body.decode())
         self.assertNotIn("Indices", weekly_page.body.decode())
         self.assertNotIn("NIFTY50", weekly_page.body.decode())
+
+
+class StockNotePersistenceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.workbook_path = Path(self.temp_dir.name) / "ticker-master-data.xlsx"
+        workbook = Workbook()
+        worksheet = workbook.active
+        worksheet.title = "Technology"
+        worksheet.append(["Symbol", "Industry"])
+        worksheet.append(["AAA", "Software"])
+        workbook.save(self.workbook_path)
+        workbook.close()
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def test_notes_are_added_updated_and_removed_without_changing_stock_sheets(self) -> None:
+        self.assertEqual(load_stock_notes(self.workbook_path), {})
+
+        self.assertFalse(
+            save_stock_note("newstock", "Watch earnings", self.workbook_path)
+        )
+        self.assertEqual(
+            load_industry_lookup(self.workbook_path),
+            {"AAA": "Software"},
+        )
+        self.assertEqual(
+            load_stock_notes(self.workbook_path),
+            {"NEWSTOCK": "Watch earnings"},
+        )
+        self.assertFalse(
+            save_stock_note(
+                "NEWSTOCK", "Check quarterly risk", self.workbook_path
+            )
+        )
+        self.assertEqual(
+            load_stock_notes(self.workbook_path),
+            {"NEWSTOCK": "Check quarterly risk"},
+        )
+
+        self.assertTrue(save_stock_note("newstock", "  ", self.workbook_path))
+        self.assertEqual(load_stock_notes(self.workbook_path), {})
+
+        workbook = load_workbook(self.workbook_path)
+        self.assertEqual(workbook["Technology"]["A2"].value, "AAA")
+        self.assertEqual(workbook["Technology"]["B2"].value, "Software")
+        self.assertEqual(workbook["Stock Notes"].max_row, 1)
+        workbook.close()
+
+    def test_note_endpoint_persists_to_the_configured_workbook(self) -> None:
+        with patch("sector_status.MASTERDATA_PATH", self.workbook_path):
+            saved = update_stock_note(
+                StockNoteUpdate(symbol="aaa", note="Watch earnings")
+            )
+            removed = update_stock_note(StockNoteUpdate(symbol="AAA", note=""))
+
+        self.assertEqual(saved["note"], "Watch earnings")
+        self.assertFalse(saved["removed"])
+        self.assertTrue(removed["removed"])
+        self.assertEqual(load_stock_notes(self.workbook_path), {})
 
 
 if __name__ == "__main__":

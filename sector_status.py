@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import html
+import os
+import tempfile
 import threading
 import webbrowser
 from pathlib import Path
@@ -13,6 +15,8 @@ import pandas as pd
 import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse
+from openpyxl import load_workbook
+from pydantic import BaseModel
 
 
 APP_HOST = "127.0.0.1"
@@ -29,13 +33,32 @@ MASTERDATA_PATH = (
     / "ticker-master-data.xlsx"
 )
 REQUIRED_COLUMNS = {"Date", "Symbol", "Sector"}
+NOTES_SHEET_NAME = "Stock Notes"
+MARKET_CAP_LABELS = {
+    "largecap": "Large Cap",
+    "midcap": "Mid Cap",
+    "smallcap": "Small Cap",
+}
 
 app = FastAPI(title="Sector Status Dashboard")
+NOTES_WRITE_LOCK = threading.Lock()
 
 
-def _render_tradingview_link(symbol: str, css_class: str = "") -> str:
+class StockNoteUpdate(BaseModel):
+    symbol: str
+    note: str
+
+
+def _render_tradingview_link(
+    symbol: str, css_class: str = "", market_cap: str = ""
+) -> str:
     """Render a stock symbol linked to its NSE TradingView chart."""
     escaped_symbol = html.escape(symbol, quote=True)
+    rendered_symbol = escaped_symbol
+    if market_cap:
+        rendered_symbol += (
+            f"<span class='ticker-market-cap'>{html.escape(market_cap)}</span>"
+        )
     class_attribute = f" class='{css_class}'" if css_class else ""
     tradingview_symbol = quote(f"NSE:{symbol}", safe="")
     return (
@@ -43,8 +66,135 @@ def _render_tradingview_link(symbol: str, css_class: str = "") -> str:
         f"href='https://www.tradingview.com/chart/?symbol={tradingview_symbol}' "
         "target='_blank' rel='noopener noreferrer' "
         f"aria-label='Open {escaped_symbol} chart on TradingView'>"
-        f"{escaped_symbol}</a>"
+        f"{rendered_symbol}</a>"
     )
+
+
+def load_stock_notes(
+    masterdata_path: Path = MASTERDATA_PATH,
+) -> dict[str, str]:
+    """Load saved notes from the optional Stock Notes worksheet."""
+    workbook = load_workbook(masterdata_path, read_only=True, data_only=True)
+    try:
+        if NOTES_SHEET_NAME not in workbook.sheetnames:
+            return {}
+        worksheet = workbook[NOTES_SHEET_NAME]
+        headers = {
+            str(cell.value).strip().casefold(): cell.column
+            for cell in worksheet[1]
+            if cell.value is not None
+        }
+        if "symbol" not in headers or "note" not in headers:
+            raise ValueError(
+                f"The '{NOTES_SHEET_NAME}' worksheet must have Symbol and Note columns."
+            )
+
+        notes: dict[str, str] = {}
+        for row in worksheet.iter_rows(min_row=2, values_only=True):
+            raw_symbol = row[headers["symbol"] - 1]
+            raw_note = row[headers["note"] - 1]
+            symbol = str(raw_symbol or "").strip().upper()
+            note = str(raw_note or "").strip()
+            if not symbol or not note:
+                continue
+            if symbol in notes:
+                raise ValueError(
+                    f"The '{NOTES_SHEET_NAME}' worksheet contains duplicate notes for {symbol}."
+                )
+            notes[symbol] = note
+        return notes
+    finally:
+        workbook.close()
+
+
+def save_stock_note(
+    symbol: str, note: str, masterdata_path: Path = MASTERDATA_PATH
+) -> bool:
+    """Upsert a note; an empty note removes its row from the notes worksheet."""
+    normalized_symbol = symbol.strip().upper()
+    if not normalized_symbol:
+        raise ValueError("A stock symbol is required to save a note.")
+    normalized_note = note.strip()
+    if not masterdata_path.is_file():
+        raise FileNotFoundError(f"Master-data workbook not found: {masterdata_path}")
+
+    with NOTES_WRITE_LOCK:
+        workbook = load_workbook(masterdata_path)
+        try:
+            if NOTES_SHEET_NAME in workbook.sheetnames:
+                worksheet = workbook[NOTES_SHEET_NAME]
+            else:
+                worksheet = workbook.create_sheet(NOTES_SHEET_NAME)
+                worksheet.append(["Symbol", "Note"])
+                worksheet.freeze_panes = "A2"
+                worksheet.auto_filter.ref = "A1:B1"
+                worksheet.column_dimensions["A"].width = 20
+                worksheet.column_dimensions["B"].width = 80
+
+            headers = {
+                str(cell.value).strip().casefold(): cell.column
+                for cell in worksheet[1]
+                if cell.value is not None
+            }
+            if "symbol" not in headers or "note" not in headers:
+                raise ValueError(
+                    f"The '{NOTES_SHEET_NAME}' worksheet must have Symbol and Note columns."
+                )
+
+            symbol_column = headers["symbol"]
+            note_column = headers["note"]
+            matching_rows = [
+                row_number
+                for row_number in range(2, worksheet.max_row + 1)
+                if str(worksheet.cell(row_number, symbol_column).value or "")
+                .strip()
+                .upper()
+                == normalized_symbol
+            ]
+            if len(matching_rows) > 1:
+                raise ValueError(
+                    f"The '{NOTES_SHEET_NAME}' worksheet contains duplicate notes for "
+                    f"{normalized_symbol}."
+                )
+
+            removed = False
+            needs_save = False
+            if normalized_note:
+                if matching_rows:
+                    worksheet.cell(matching_rows[0], note_column).value = normalized_note
+                else:
+                    worksheet.append([normalized_symbol, normalized_note])
+                needs_save = True
+            elif matching_rows:
+                worksheet.delete_rows(matching_rows[0], 1)
+                removed = True
+                needs_save = True
+
+            if needs_save:
+                with tempfile.NamedTemporaryFile(
+                    dir=masterdata_path.parent,
+                    prefix=f".{masterdata_path.stem}-",
+                    suffix=".xlsx",
+                    delete=False,
+                ) as temporary_file:
+                    temporary_path = Path(temporary_file.name)
+                try:
+                    workbook.save(temporary_path)
+                    os.replace(temporary_path, masterdata_path)
+                finally:
+                    if temporary_path.exists():
+                        temporary_path.unlink()
+            return removed
+        finally:
+            workbook.close()
+
+
+def _normalize_market_caps(data: pd.DataFrame) -> pd.Series:
+    """Map CSV cap labels to consistent display labels."""
+    if "Marketcapname" not in data.columns:
+        return pd.Series("", index=data.index, dtype="string")
+    normalized = data["Marketcapname"].astype("string").str.strip().str.casefold()
+    return normalized.map(MARKET_CAP_LABELS).fillna("")
 
 
 def build_sector_summary(csv_path: Path = CSV_PATH) -> dict[str, Any]:
@@ -76,6 +226,7 @@ def build_sector_summary(csv_path: Path = CSV_PATH) -> dict[str, Any]:
         _week=parsed_dates.dt.to_period("W-SUN"),
         Symbol=normalized_symbols,
         Sector=normalized_sectors,
+        MarketCap=_normalize_market_caps(data),
     )
     invalid_symbol_rows = data["Symbol"].isna() | data["Symbol"].eq("")
     invalid_symbol_count = int(invalid_symbol_rows.sum())
@@ -175,6 +326,11 @@ def _build_weekly_stocks(
             (month_data["_week"] == week) & (month_data["Sector"] == sector)
         ]
         symbols = sorted(week_data["Symbol"].astype(str).unique().tolist())
+        market_caps = (
+            week_data.drop_duplicates("Symbol")
+            .set_index("Symbol")["MarketCap"]
+            .to_dict()
+        )
         weekly_stocks.append(
             {
                 "number": week_number,
@@ -182,6 +338,9 @@ def _build_weekly_stocks(
                 "date_range": _week_date_range(month, week),
                 "stock_count": len(symbols),
                 "symbols": symbols,
+                "market_caps": {
+                    symbol: str(market_caps.get(symbol) or "") for symbol in symbols
+                },
             }
         )
     return weekly_stocks
@@ -209,6 +368,11 @@ def _build_weekly_rankings(
         if counts.empty:
             continue
 
+        market_cap_counts = (
+            classified.groupby(["Sector", "MarketCap"])["Symbol"]
+            .nunique()
+            .to_dict()
+        )
         total_sector_memberships = int(counts.sum())
         ranked_sectors = sorted(
             counts.items(),
@@ -220,6 +384,10 @@ def _build_weekly_rankings(
                 "name": str(sector),
                 "stock_count": int(stock_count),
                 "share": int(stock_count) / total_sector_memberships * 100,
+                "market_caps": {
+                    label: int(market_cap_counts.get((sector, label), 0))
+                    for label in MARKET_CAP_LABELS.values()
+                },
             }
             for rank, (sector, stock_count) in enumerate(ranked_sectors, start=1)
         ]
@@ -240,12 +408,18 @@ def load_industry_lookup(
     masterdata_path: Path = MASTERDATA_PATH,
 ) -> dict[str, str]:
     """Load symbol-to-industry mappings from every master-data worksheet."""
-    worksheets = pd.read_excel(
-        masterdata_path,
-        sheet_name=None,
-        usecols=["Symbol", "Industry"],
-        dtype="string",
-    )
+    with pd.ExcelFile(masterdata_path) as workbook:
+        stock_sheets = [
+            sheet for sheet in workbook.sheet_names if sheet != NOTES_SHEET_NAME
+        ]
+        if not stock_sheets:
+            return {}
+        worksheets = pd.read_excel(
+            workbook,
+            sheet_name=stock_sheets,
+            usecols=["Symbol", "Industry"],
+            dtype="string",
+        )
     industry_rows = pd.concat(worksheets.values(), ignore_index=True)
     industry_rows["Symbol"] = (
         industry_rows["Symbol"].fillna("").str.strip().str.upper()
@@ -299,7 +473,9 @@ def _render_weekly_blocks(weeks: list[dict[str, Any]]) -> str:
     blocks = []
     for week in weeks:
         chips = "".join(
-            _render_tradingview_link(symbol, "ticker-chip")
+            _render_tradingview_link(
+                symbol, "ticker-chip", week["market_caps"].get(symbol, "")
+            )
             for symbol in week["symbols"]
         )
         contents = (
@@ -378,11 +554,22 @@ def _render_weekly_leaderboard(
             f"/sector/{month['key']}?sector={quote(sector['name'], safe='')}"
         )
         bar_width = sector["stock_count"] / max_count * 100
+        market_cap_badges = "".join(
+            "<span class='market-cap-badge "
+            f"{css_class}'><span>{short_label}</span>"
+            f"<strong>{sector['market_caps'][label]:,}</strong></span>"
+            for label, short_label, css_class in (
+                ("Large Cap", "Large", "large-cap"),
+                ("Mid Cap", "Mid", "mid-cap"),
+                ("Small Cap", "Small", "small-cap"),
+            )
+        )
         rows.append(
             "<tr class='weekly-rank-row'>"
             f"<td class='weekly-rank'>{sector['rank']:02}</td>"
-            "<td class='weekly-sector'>"
-            f"<a href='{detail_url}'>{html.escape(sector['name'])}</a></td>"
+            "<td class='weekly-sector'><div class='weekly-sector-name'>"
+            f"<a href='{detail_url}'>{html.escape(sector['name'])}</a></div>"
+            f"<div class='market-cap-counts'>{market_cap_badges}</div></td>"
             f"<td class='weekly-count'>{sector['stock_count']:,}</td>"
             f"<td><div class='weekly-bar'><span style='width:{bar_width:.2f}%'>"
             "</span></div></td>"
@@ -398,7 +585,7 @@ def _render_weekly_leaderboard(
         f"<span>{week['total_stocks']:,} distinct stocks scanned</span></div>"
         "</header>"
         "<div class='weekly-table-wrap'><table class='weekly-table'>"
-        "<thead><tr><th>Rank</th><th>Sector</th><th>Stocks</th>"
+        "<thead><tr><th>Rank</th><th>Sector and market-cap mix</th><th>Stocks</th>"
         "<th>Relative size</th><th>Share</th></tr></thead>"
         f"<tbody>{''.join(rows)}</tbody></table></div>"
         "</article>"
@@ -545,8 +732,10 @@ h1 {{ margin:7px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.13;
 .ticker-chips {{ display:flex; flex-wrap:wrap; gap:6px; }}
 .ticker-chip {{ padding:4px 8px; border:1px solid #e5e8f2; border-radius:6px;
   background:white; color:#34425b; font:650 10px ui-monospace, SFMono-Regular, Menlo, monospace;
-  text-decoration:none; }}
+  display:inline-flex; align-items:center; gap:6px; text-decoration:none; }}
 .ticker-chip:hover {{ border-color:#c8c4f5; color:#5549cb; }}
+.ticker-market-cap {{ padding:2px 5px; border:1px solid #dfe4ee; border-radius:999px;
+  color:#65728a; background:#f7f8fc; font:700 8px/1.2 Inter,ui-sans-serif,system-ui,sans-serif; }}
 .week-block .ticker-chip {{ background:#f7f8fc; }}
 .empty-week {{ margin:0; color:#929bb0; font-size:10px; }}
 .open-sector {{ display:inline-flex; align-items:center; align-self:center; gap:5px;
@@ -598,6 +787,25 @@ Weekly Sector Rankings</a><a class="refresh" href="/">Refresh data</a></div></he
 def sector_summary_api() -> JSONResponse:
     """Expose the same monthly rankings as JSON for integrations."""
     return JSONResponse(content=build_sector_summary())
+
+
+@app.post("/api/stock-notes")
+def update_stock_note(update: StockNoteUpdate) -> dict[str, Any]:
+    """Save a stock note or remove it when the submitted note is blank."""
+    if not update.symbol.strip():
+        raise HTTPException(status_code=422, detail="A stock symbol is required.")
+    try:
+        removed = save_stock_note(update.symbol, update.note, MASTERDATA_PATH)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not update the master-data workbook: {exc}",
+        ) from exc
+    return {
+        "symbol": update.symbol.strip().upper(),
+        "note": update.note.strip(),
+        "removed": removed,
+    }
 
 
 @app.get("/weekly-sector-rankings", response_class=HTMLResponse)
@@ -665,16 +873,26 @@ h1 {{ margin:6px 0 8px; font-size:clamp(27px,4vw,38px); line-height:1.15;
 .weekly-date strong {{ color:#45536b; font-size:12px; }}
 .weekly-date span {{ color:var(--muted); font-size:10px; }}
 .weekly-table-wrap {{ width:100%; overflow-x:auto; }}
-.weekly-table {{ width:100%; min-width:680px; border-collapse:collapse; text-align:left; }}
+.weekly-table {{ width:100%; min-width:760px; border-collapse:collapse; text-align:left; }}
 .weekly-table th {{ padding:10px 16px; color:#758198; background:#f8f9fc;
   font-size:9px; font-weight:800; letter-spacing:.9px; text-transform:uppercase; }}
-.weekly-table td {{ padding:10px 16px; border-top:1px solid #f0f2f6; }}
+.weekly-table td {{ padding:12px 16px; border-top:1px solid #e8ebf3; }}
 .weekly-rank-row:first-child {{ background:#f7f6ff; }}
 .weekly-rank {{ width:72px; color:#8d96aa; font:750 11px ui-monospace,SFMono-Regular,Menlo,monospace; }}
+.weekly-sector {{ min-width:310px; }}
+.weekly-sector-name {{ margin-bottom:7px; }}
 .weekly-sector a {{ color:#293750; font-size:13px; font-weight:700; text-decoration:none; }}
 .weekly-sector a:hover {{ color:var(--accent); text-decoration:underline; }}
 .weekly-rank-row:first-child .weekly-rank,.weekly-rank-row:first-child .weekly-sector a {{
   color:#5549cb; }}
+.market-cap-counts {{ display:flex; flex-wrap:wrap; gap:6px; }}
+.market-cap-badge {{ display:inline-flex; align-items:center; gap:6px;
+  padding:4px 8px; border:1px solid; border-radius:999px; font-size:9px;
+  line-height:1.2; white-space:nowrap; }}
+.market-cap-badge strong {{ font-size:10px; }}
+.market-cap-badge.large-cap {{ border-color:#d6d0ff; color:#5144b8; background:#f4f2ff; }}
+.market-cap-badge.mid-cap {{ border-color:#cce3f6; color:#28638b; background:#f0f8ff; }}
+.market-cap-badge.small-cap {{ border-color:#cee8d8; color:#32734a; background:#f1faf4; }}
 .weekly-count {{ width:110px; color:#38465e; font-size:13px; font-weight:750; }}
 .weekly-bar {{ width:100%; min-width:90px; height:7px; overflow:hidden;
   border-radius:99px; background:#edf0f7; }}
@@ -737,19 +955,40 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
     escaped_sector = html.escape(selected_sector["name"])
     escaped_month = html.escape(month["label"])
     industry_lookup = load_industry_lookup()
+    notes_lookup = load_stock_notes()
     weekly_sections = []
     for week in reversed(selected_sector["weekly_stocks"]):
         if not week["symbols"]:
             continue
-        stock_rows = "".join(
-            "<tr class='stock-row' data-symbol='"
-            f"{html.escape(symbol, quote=True)}'>"
-            f"<td class='symbol-code'>{_render_tradingview_link(symbol)}</td>"
-            f"<td class='sector-cell'>{escaped_sector}</td>"
-            f"<td class='industry-cell'>"
-            f"{html.escape(industry_lookup.get(symbol, ''))}</td></tr>"
-            for symbol in week["symbols"]
-        )
+        stock_rows = []
+        for symbol in week["symbols"]:
+            escaped_symbol = html.escape(symbol, quote=True)
+            market_cap = week["market_caps"].get(symbol, "")
+            escaped_market_cap = html.escape(market_cap)
+            saved_note = html.escape(notes_lookup.get(symbol, ""))
+            market_cap_cell = (
+                f"<span class='market-cap-tag'>{escaped_market_cap}</span>"
+                if escaped_market_cap
+                else "<span class='market-cap-missing'>—</span>"
+            )
+            stock_rows.append(
+                "<tr class='stock-row' data-symbol='"
+                f"{escaped_symbol}'>"
+                f"<td class='symbol-code'>{_render_tradingview_link(symbol)}</td>"
+                f"<td class='sector-cell'>{escaped_sector}</td>"
+                f"<td class='industry-cell'>"
+                f"{html.escape(industry_lookup.get(symbol, ''))}</td>"
+                f"<td class='market-cap-cell'>{market_cap_cell}</td>"
+                "<td class='note-cell'><form class='stock-note-form' "
+                f"data-symbol='{escaped_symbol}'>"
+                f"<textarea class='stock-note-input' rows='2' "
+                f"aria-label='Stock note for {escaped_symbol}' "
+                "placeholder='Add a note; save blank to remove'>"
+                f"{saved_note}</textarea>"
+                "<button class='save-note-button' type='submit'>Save</button>"
+                "<span class='note-status' aria-live='polite'></span>"
+                "</form></td></tr>"
+            )
         weekly_sections.append(
             "<section class='week-card'>"
             f"<header class='week-card-header'><strong>{week['label']}</strong>"
@@ -757,8 +996,9 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
             f"{week['stock_count']} stocks</span></header>"
             "<div class='table-wrap'><table class='week-stock-table'>"
             "<thead><tr><th scope='col'>Symbol</th><th scope='col'>Sector</th>"
-            "<th scope='col'>Industry</th></tr></thead>"
-            f"<tbody>{stock_rows}</tbody></table></div></section>"
+            "<th scope='col'>Industry</th><th scope='col'>Market cap</th>"
+            "<th scope='col'>Stock note</th></tr></thead>"
+            f"<tbody>{''.join(stock_rows)}</tbody></table></div></section>"
         )
     weekly_sections_html = "".join(weekly_sections)
     return HTMLResponse(
@@ -798,8 +1038,8 @@ h1 {{ margin:6px 0 4px; font-size:clamp(28px,5vw,42px); line-height:1.15;
 .stock-search:focus {{ border-color:#9289ed; box-shadow:0 0 0 3px #7569ed1c; }}
 .week-grid {{ display:flex; flex-direction:column; gap:16px; margin-bottom:18px; }}
 .week-card {{ width:100%; min-width:0; padding:18px 20px;
-  border:1px solid var(--line); border-radius:14px;
-  background:white; box-shadow:0 4px 12px #25334b06; }}
+  border:1px solid #dce2ed; border-radius:14px;
+  background:white; box-shadow:0 5px 16px #25334b0a; }}
 .week-card[hidden] {{ display:none; }}
 .week-card-header {{ display:flex; justify-content:space-between; align-items:center;
   gap:10px; margin-bottom:13px; }}
@@ -807,18 +1047,39 @@ h1 {{ margin:6px 0 4px; font-size:clamp(28px,5vw,42px); line-height:1.15;
 .week-card-header span {{ color:var(--muted); font-size:12px; }}
 .table-wrap {{ width:100%; overflow-x:auto; border:1px solid var(--line);
   border-radius:11px; }}
-.week-stock-table {{ width:100%; min-width:600px; border-collapse:collapse; text-align:left; }}
+.week-stock-table {{ width:100%; min-width:980px; border-collapse:collapse; text-align:left; }}
 .week-stock-table th {{ padding:12px 16px; color:#66728a; background:#f7f8fc;
   font-size:10px; font-weight:800; letter-spacing:.8px; text-transform:uppercase; }}
+.week-stock-table th:first-child {{ position:sticky; left:0; z-index:2; }}
 .week-stock-table td {{ padding:11px 16px; border-top:1px solid #edf0f5;
   color:#44516a; font-size:13px; }}
 .week-stock-table tbody tr:hover {{ background:#fafaff; }}
 .week-stock-table .symbol-code {{ width:25%; color:#25334b;
+  position:sticky; left:0; z-index:1; background:white;
   font:750 16px ui-monospace,SFMono-Regular,Menlo,monospace; }}
 .week-stock-table .symbol-code a {{ color:inherit; text-decoration:none; }}
 .week-stock-table .symbol-code a:hover {{ color:#5549cb; text-decoration:underline; }}
 .week-stock-table .sector-cell {{ width:32%; color:#5c55b5; font-weight:650; }}
-.week-stock-table .industry-cell {{ width:43%; }}
+.week-stock-table .industry-cell {{ width:18%; }}
+.market-cap-cell {{ width:14%; white-space:nowrap; }}
+.market-cap-tag {{ display:inline-flex; padding:5px 9px; border:1px solid #d6d0ff;
+  border-radius:999px; color:#5144b8; background:#f4f2ff; font-size:10px;
+  font-weight:750; }}
+.market-cap-missing {{ color:#9aa3b5; }}
+.note-cell {{ width:33%; min-width:290px; }}
+.stock-note-form {{ display:grid; grid-template-columns:minmax(0,1fr) auto;
+  align-items:start; gap:7px; }}
+.stock-note-input {{ min-height:58px; width:100%; resize:vertical; padding:8px 10px;
+  border:1px solid #dce2ed; border-radius:9px; outline:none; color:var(--ink);
+  background:#fcfdff; font:inherit; font-size:12px; line-height:1.45; }}
+.stock-note-input:focus {{ border-color:#9c94ef; box-shadow:0 0 0 3px #7569ed1c; }}
+.save-note-button {{ padding:8px 10px; border:1px solid #c9c4f4;
+  border-radius:8px; color:#5148b5; background:#f7f6ff; font:inherit;
+  font-size:10px; font-weight:700; cursor:pointer; }}
+.save-note-button:hover {{ border-color:#9289ed; background:#eeecff; }}
+.save-note-button:disabled {{ cursor:wait; opacity:.65; }}
+.note-status {{ grid-column:1/-1; min-height:15px; color:#32734a; font-size:10px; }}
+.note-status.error {{ color:#b33d45; }}
 .stock-row[hidden] {{ display:none; }}
 .no-results {{ display:none; padding:28px; border:1px dashed #d9deea;
   border-radius:12px; color:var(--muted); background:white; text-align:center; }}
@@ -866,6 +1127,35 @@ search.addEventListener("input", () => {{
   }}
   noResults.classList.toggle("visible", query !== "" && visibleCount === 0);
 }});
+
+for (const form of document.querySelectorAll(".stock-note-form")) {{
+  form.addEventListener("submit", async event => {{
+    event.preventDefault();
+    const button = form.querySelector(".save-note-button");
+    const status = form.querySelector(".note-status");
+    const note = form.querySelector(".stock-note-input").value;
+    status.textContent = "Saving...";
+    status.classList.remove("error");
+    button.disabled = true;
+    try {{
+      const response = await fetch("/api/stock-notes", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ symbol: form.dataset.symbol, note }})
+      }});
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || "The note could not be saved.");
+      status.textContent = result.removed
+        ? "Note removed from workbook."
+        : "Saved to ticker-master-data.xlsx.";
+    }} catch (error) {{
+      status.textContent = `Save failed: ${{error.message}}`;
+      status.classList.add("error");
+    }} finally {{
+      button.disabled = false;
+    }}
+  }});
+}}
 </script></body></html>"""
     )
 

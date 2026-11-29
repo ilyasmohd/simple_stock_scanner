@@ -58,17 +58,24 @@ the month boundaries; each week includes only symbols scanned during that week.
 Rows classified under the `Indices` sector are excluded from rankings, stock
 lists, and monthly stock totals.
 Sector detail pages show populated weeks newest-first in full-width tables with
-symbol, sector, and industry columns. Industry values are read from
-`masterdata_excels/ticker-master-data.xlsx`; unmatched symbols have a blank
-industry cell. Symbol codes use larger, readable text, with horizontal table
-scrolling on narrow screens.
+symbol, sector, industry, market-cap, and stock-note columns. Industry values
+are read from `masterdata_excels/ticker-master-data.xlsx`; unmatched symbols
+have a blank industry cell. Market-cap labels come from the CSV's
+`Marketcapname` column.
+
+Stock notes are stored in a dedicated `Stock Notes` worksheet in
+`masterdata_excels/ticker-master-data.xlsx`, so notes also work for symbols not
+listed in its sector worksheets. Click **Save** for a note; saving an empty
+note removes that symbol's note entry. Symbol codes use larger, readable text,
+with horizontal table scrolling on narrow screens.
 
 The main dashboard links to **Weekly Sector Rankings**, which ranks every
 classified sector by distinct stocks for each populated week in those same
 months. Weeks and months are shown newest-first; stocks are counted only in the
-week they were scanned and are not carried forward. The sector names link to
-their month-specific stock lists. Every displayed stock symbol links to its
-NSE chart on TradingView and opens in a new browser tab.
+week they were scanned and are not carried forward. Each sector row also shows
+the weekly large-, mid-, and small-cap counts. The sector names link to their
+month-specific stock lists. Every displayed stock symbol links to its NSE
+chart on TradingView and opens in a new browser tab.
 
 Start it from the repository root:
 
