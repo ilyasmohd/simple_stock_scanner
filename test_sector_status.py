@@ -13,6 +13,7 @@ from openpyxl import Workbook, load_workbook
 
 from sector_status import (
     _render_month,
+    _render_weekly_top_five_chart,
     build_sector_summary,
     home,
     load_industry_lookup,
@@ -189,6 +190,15 @@ class BuildSectorSummaryTests(unittest.TestCase):
         self.assertIn("Weekly Sector Rankings", weekly_html)
         self.assertIn("Relative size", weekly_html)
         self.assertIn("Sector and market-cap mix", weekly_html)
+        november_chart_start = weekly_html.index(
+            "<section class='top-five-chart'",
+            weekly_html.index("weekly-month-2026-11"),
+        )
+        self.assertLess(
+            weekly_html.index("<h4>Week 1</h4>", november_chart_start),
+            weekly_html.index("<h4>Week 2</h4>", november_chart_start),
+        )
+        self.assertIn("Bars compare distinct stocks across the month", weekly_html)
         self.assertIn(
             "<span class='market-cap-badge large-cap'><span>Large</span>"
             "<strong>2</strong></span>",
@@ -199,6 +209,19 @@ class BuildSectorSummaryTests(unittest.TestCase):
             weekly_html.index("weekly-month-2026-11"),
             weekly_html.index("weekly-month-2026-10"),
         )
+        all_rankings_start = weekly_html.index(
+            "<section class='all-weekly-rankings'"
+        )
+        for month_key in ("2026-11", "2026-10", "2026-09"):
+            chart_section = weekly_html.index(
+                f"<section class='weekly-month' id='weekly-month-{month_key}'>"
+            )
+            self.assertLess(chart_section, all_rankings_start)
+            self.assertLess(
+                weekly_html.index("<section class='top-five-chart'", chart_section),
+                all_rankings_start,
+            )
+        self.assertIn("Complete weekly rankings", weekly_html)
         self.assertLess(
             weekly_html.index("<h3>Week 3</h3>"),
             weekly_html.index("<h3>Week 2</h3>"),
@@ -217,7 +240,11 @@ class BuildSectorSummaryTests(unittest.TestCase):
             ),
             patch(
                 "sector_status.load_stock_notes",
-                return_value={"FFF": "Review earnings before entry."},
+                return_value={
+                    "DDD": "Already invested.",
+                    "FFF": "Review earnings before entry.",
+                    "HHH": "Needs follow-up.",
+                },
             ),
             patch(
                 "sector_status.load_stock_ignores",
@@ -261,6 +288,10 @@ class BuildSectorSummaryTests(unittest.TestCase):
         self.assertIn(
             "<tr class='stock-row ignored' data-symbol='FFF'>", november_html
         )
+        self.assertNotIn(
+            "<tr class='stock-row ignored has-note' data-symbol='FFF'>",
+            november_html,
+        )
         self.assertIn(
             "class='stock-ignore-input' type='checkbox' data-symbol='FFF' checked",
             november_html,
@@ -294,6 +325,19 @@ class BuildSectorSummaryTests(unittest.TestCase):
         )
         self.assertIn(
             "<tr class='stock-row invested' data-symbol='DDD'>", week_two_html
+        )
+        self.assertNotIn(
+            "<tr class='stock-row invested has-note' data-symbol='DDD'>",
+            week_two_html,
+        )
+        self.assertIn(
+            "<tr class='stock-row has-note' data-symbol='HHH'>",
+            week_two_html,
+        )
+        self.assertIn(".stock-row.has-note td", healthcare_html)
+        self.assertIn(
+            'row.classList.toggle("has-note", hasNote && !hasStatus)',
+            healthcare_html,
         )
         self.assertIn(
             "class='stock-invest-input' type='checkbox' data-symbol='DDD' checked",
@@ -390,6 +434,80 @@ class BuildSectorSummaryTests(unittest.TestCase):
         self.assertNotIn("NIFTY50", page.body.decode())
         self.assertNotIn("Indices", weekly_page.body.decode())
         self.assertNotIn("NIFTY50", weekly_page.body.decode())
+
+
+class WeeklyTopFiveChartTests(unittest.TestCase):
+    def test_chart_limits_each_week_to_five_and_shows_rank_movement(self) -> None:
+        def sector(name: str, rank: int, stock_count: int) -> dict[str, object]:
+            return {
+                "name": name,
+                "rank": rank,
+                "stock_count": stock_count,
+                "market_caps": {
+                    "Large Cap": rank,
+                    "Mid Cap": rank + 1,
+                    "Small Cap": rank + 2,
+                },
+            }
+
+        month = {
+            "key": "2026-11",
+            "label": "November 2026",
+            "weekly_rankings": [
+                {
+                    "label": "Week 1",
+                    "date_range": "Nov 1",
+                    "sectors": [
+                        sector("Technology", 1, 10),
+                        sector("Healthcare", 2, 9),
+                        sector("Financials", 3, 8),
+                        sector("Industrials", 4, 7),
+                        sector("Consumer", 5, 6),
+                        sector("Utilities", 6, 5),
+                    ],
+                },
+                {
+                    "label": "Week 2",
+                    "date_range": "Nov 2–8",
+                    "sectors": [
+                        sector("Healthcare", 1, 10),
+                        sector("Technology", 2, 9),
+                        sector("Financials", 3, 8),
+                        sector("Industrials", 4, 7),
+                        sector("Consumer", 5, 6),
+                        sector("Utilities", 6, 5),
+                    ],
+                },
+            ],
+        }
+
+        chart = _render_weekly_top_five_chart(month)
+
+        self.assertEqual(chart.count("class='top-five-entry'"), 10)
+        self.assertEqual(chart.count("class='market-cap-badge"), 30)
+        self.assertNotIn("Utilities", chart)
+        self.assertIn(
+            "<div class='top-five-market-caps' "
+            "aria-label='Market-cap counts for Technology'>"
+            "<span class='market-cap-badge large-cap'><span>Large</span>"
+            "<strong>1</strong></span>"
+            "<span class='market-cap-badge mid-cap'><span>Mid</span>"
+            "<strong>2</strong></span>"
+            "<span class='market-cap-badge small-cap'><span>Small</span>"
+            "<strong>3</strong></span></div>",
+            chart,
+        )
+        self.assertLess(chart.index("<h4>Week 1</h4>"), chart.index("<h4>Week 2</h4>"))
+        self.assertIn(
+            "aria-label='Moved down 1 rank(s) since the previous populated week' "
+            "title='Moved down 1 rank(s) since the previous populated week'>↓1",
+            chart,
+        )
+        self.assertIn(
+            "aria-label='Moved up 1 rank(s) since the previous populated week' "
+            "title='Moved up 1 rank(s) since the previous populated week'>↑1",
+            chart,
+        )
 
 
 class StockNotePersistenceTests(unittest.TestCase):

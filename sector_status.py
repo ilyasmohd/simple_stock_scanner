@@ -707,6 +707,20 @@ def _render_month(month: dict[str, Any]) -> str:
     )
 
 
+def _render_market_cap_badges(market_caps: dict[str, int]) -> str:
+    """Render the familiar rounded market-cap count badges."""
+    return "".join(
+        "<span class='market-cap-badge "
+        f"{css_class}'><span>{short_label}</span>"
+        f"<strong>{market_caps[label]:,}</strong></span>"
+        for label, short_label, css_class in (
+            ("Large Cap", "Large", "large-cap"),
+            ("Mid Cap", "Mid", "mid-cap"),
+            ("Small Cap", "Small", "small-cap"),
+        )
+    )
+
+
 def _render_weekly_leaderboard(
     month: dict[str, Any], week: dict[str, Any]
 ) -> str:
@@ -718,16 +732,7 @@ def _render_weekly_leaderboard(
             f"/sector/{month['key']}?sector={quote(sector['name'], safe='')}"
         )
         bar_width = sector["stock_count"] / max_count * 100
-        market_cap_badges = "".join(
-            "<span class='market-cap-badge "
-            f"{css_class}'><span>{short_label}</span>"
-            f"<strong>{sector['market_caps'][label]:,}</strong></span>"
-            for label, short_label, css_class in (
-                ("Large Cap", "Large", "large-cap"),
-                ("Mid Cap", "Mid", "mid-cap"),
-                ("Small Cap", "Small", "small-cap"),
-            )
-        )
+        market_cap_badges = _render_market_cap_badges(sector["market_caps"])
         rows.append(
             "<tr class='weekly-rank-row'>"
             f"<td class='weekly-rank'>{sector['rank']:02}</td>"
@@ -756,8 +761,115 @@ def _render_weekly_leaderboard(
     )
 
 
-def _render_weekly_month(month: dict[str, Any]) -> str:
-    """Render a month's populated weekly rankings, newest week first."""
+def _render_weekly_top_five_chart(month: dict[str, Any]) -> str:
+    """Render a month as week-by-week top-five sector bars with rank movement."""
+    weeks = month["weekly_rankings"]
+    if not weeks:
+        return ""
+
+    top_sectors = [
+        sector
+        for week in weeks
+        for sector in week["sectors"][:5]
+    ]
+    max_count = max(sector["stock_count"] for sector in top_sectors)
+    previous_ranks: dict[str, int] = {}
+    week_charts = []
+    for week in weeks:
+        entries = []
+        current_ranks = {}
+        for sector in week["sectors"][:5]:
+            name = sector["name"]
+            rank = sector["rank"]
+            current_ranks[name] = rank
+            previous_rank = previous_ranks.get(name)
+            if previous_rank is None:
+                if previous_ranks:
+                    movement = "NEW"
+                    movement_title = "Entered the top five this week"
+                    movement_class = "new"
+                else:
+                    movement = "START"
+                    movement_title = "Starting position this month"
+                    movement_class = "start"
+            elif previous_rank > rank:
+                change = previous_rank - rank
+                movement = f"↑{change}"
+                movement_title = (
+                    f"Moved up {change} rank(s) since the previous populated week"
+                )
+                movement_class = "up"
+            elif previous_rank < rank:
+                change = rank - previous_rank
+                movement = f"↓{change}"
+                movement_title = (
+                    f"Moved down {change} rank(s) since the previous populated week"
+                )
+                movement_class = "down"
+            else:
+                movement = "="
+                movement_title = "Held the same rank as the previous populated week"
+                movement_class = "same"
+
+            detail_url = (
+                f"/sector/{month['key']}?sector={quote(name, safe='')}"
+            )
+            bar_width = sector["stock_count"] / max_count * 100
+            market_cap_badges = _render_market_cap_badges(sector["market_caps"])
+            entries.append(
+                "<li class='top-five-entry'>"
+                f"<span class='top-five-rank' aria-label='Rank {rank}'>"
+                f"{rank:02}</span>"
+                "<div class='top-five-sector'>"
+                "<div class='top-five-sector-heading'>"
+                f"<a href='{detail_url}' title='{html.escape(name, quote=True)}'>"
+                f"{html.escape(name)}</a>"
+                f"<span class='rank-movement {movement_class}' "
+                f"aria-label='{movement_title}' title='{movement_title}'>"
+                f"{movement}</span></div>"
+                "<div class='top-five-bar'><span "
+                f"style='width:{bar_width:.2f}%'></span></div>"
+                f"<div class='top-five-market-caps' "
+                f"aria-label='Market-cap counts for {html.escape(name, quote=True)}'>"
+                f"{market_cap_badges}</div></div>"
+                f"<span class='top-five-count'>{sector['stock_count']:,}</span>"
+                "</li>"
+            )
+        week_charts.append(
+            "<article class='top-five-week'>"
+            "<header class='top-five-week-heading'>"
+            f"<h4>{html.escape(week['label'])}</h4>"
+            f"<span>{html.escape(week['date_range'])}</span></header>"
+            f"<ol class='top-five-list'>{''.join(entries)}</ol></article>"
+        )
+        previous_ranks = current_ranks
+
+    return (
+        "<section class='top-five-chart' "
+        f"aria-label='Top five sectors by week in {html.escape(month['label'])}'>"
+        "<header class='top-five-chart-heading'><div>"
+        "<h3>Weekly top five sectors</h3>"
+        "<p>Bars compare distinct stocks across the month; rank badges and arrows "
+        "show each sector's position and movement.</p></div>"
+        "<span class='top-five-scale'>Longer bar = more stocks</span></header>"
+        f"<div class='top-five-weeks'>{''.join(week_charts)}</div>"
+        "</section>"
+    )
+
+
+def _render_weekly_month_chart(month: dict[str, Any]) -> str:
+    """Render one month heading and its top-five weekly chart."""
+    chart = _render_weekly_top_five_chart(month)
+    return (
+        f"<section class='weekly-month' id='weekly-month-{month['key']}'>"
+        f"<header class='weekly-month-heading'><h2>{html.escape(month['label'])}</h2>"
+        f"<span>{len(month['weekly_rankings'])} populated weeks</span></header>"
+        f"{chart}</section>"
+    )
+
+
+def _render_weekly_month_rankings(month: dict[str, Any]) -> str:
+    """Render all ranked sectors for each week in a month."""
     week_cards = "".join(
         _render_weekly_leaderboard(month, week)
         for week in reversed(month["weekly_rankings"])
@@ -767,8 +879,9 @@ def _render_weekly_month(month: dict[str, Any]) -> str:
             "<p class='weekly-empty'>No classified stocks were recorded this month.</p>"
         )
     return (
-        f"<section class='weekly-month' id='weekly-month-{month['key']}'>"
-        f"<header class='weekly-month-heading'><h2>{month['label']}</h2>"
+        "<section class='weekly-month-rankings'>"
+        f"<header class='weekly-rankings-month-heading'><h3>"
+        f"{html.escape(month['label'])}</h3>"
         f"<span>{len(month['weekly_rankings'])} populated weeks</span></header>"
         f"{week_cards}</section>"
     )
@@ -1020,12 +1133,18 @@ def update_stock_investment(update: StockInvestUpdate) -> dict[str, Any]:
 def weekly_sector_rankings() -> HTMLResponse:
     """Show every sector ranked for each populated week in the latest months."""
     months = build_sector_summary()["months"]
-    month_links = "".join(
-        f"<a href='#weekly-month-{month['key']}'>{month['label']}</a>"
-        for month in reversed(months)
+    month_links = (
+        "<a href='#all-weekly-rankings'>Complete rankings</a>"
+        + "".join(
+            f"<a href='#weekly-month-{month['key']}'>{month['label']}</a>"
+            for month in reversed(months)
+        )
     )
-    month_sections = "".join(
-        _render_weekly_month(month) for month in reversed(months)
+    month_charts = "".join(
+        _render_weekly_month_chart(month) for month in reversed(months)
+    )
+    month_rankings = "".join(
+        _render_weekly_month_rankings(month) for month in reversed(months)
     )
     week_count = sum(len(month["weekly_rankings"]) for month in months)
     return HTMLResponse(
@@ -1070,6 +1189,13 @@ h1 {{ margin:6px 0 8px; font-size:clamp(27px,4vw,38px); line-height:1.15;
   gap:12px; margin-bottom:11px; }}
 .weekly-month-heading h2 {{ margin:0; font-size:22px; letter-spacing:-.5px; }}
 .weekly-month-heading span {{ color:var(--muted); font-size:12px; }}
+.all-weekly-rankings {{ margin-top:34px; scroll-margin-top:16px; }}
+.weekly-all-sectors-heading h2 {{ margin:0; color:#293750; font-size:23px; }}
+.weekly-all-sectors-heading p {{ margin:3px 0 0; color:var(--muted); font-size:12px; }}
+.weekly-rankings-month-heading {{ display:flex; justify-content:space-between;
+  align-items:baseline; gap:12px; margin:24px 0 10px; }}
+.weekly-rankings-month-heading h3 {{ margin:0; color:#38465e; font-size:18px; }}
+.weekly-rankings-month-heading span {{ color:var(--muted); font-size:12px; }}
 .weekly-card {{ margin:0 0 14px; overflow:hidden; border:1px solid var(--line);
   border-radius:15px; background:white; box-shadow:0 5px 16px #25334b08; }}
 .weekly-card-heading {{ display:flex; justify-content:space-between; align-items:center;
@@ -1109,6 +1235,52 @@ h1 {{ margin:6px 0 8px; font-size:clamp(27px,4vw,38px); line-height:1.15;
 .weekly-rank-row:first-child .weekly-bar span {{
   background:linear-gradient(90deg,#6255df,#9a8fff); }}
 .weekly-share {{ width:80px; color:#7f899e; text-align:right; font-size:11px; }}
+.top-five-chart {{ margin:0 0 23px; padding:20px; border:1px solid var(--line);
+  border-radius:15px; background:white; box-shadow:0 5px 16px #25334b08; }}
+.top-five-chart-heading {{ display:flex; justify-content:space-between; align-items:flex-end;
+  gap:16px; margin-bottom:13px; }}
+.top-five-chart-heading h3,.weekly-all-sectors-heading h3 {{
+  margin:0; color:#293750; font-size:16px; }}
+.top-five-chart-heading p {{ margin:3px 0 0; color:var(--muted); font-size:11px; }}
+.top-five-scale {{ flex:none; color:var(--muted); font-size:10px; }}
+.top-five-weeks {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(245px,1fr));
+  gap:11px; }}
+.top-five-week {{ min-width:0; padding:14px; border:1px solid #e9edf4;
+  border-radius:11px; background:#fbfcff; }}
+.top-five-week-heading {{ display:flex; justify-content:space-between; align-items:baseline;
+  gap:8px; padding-bottom:8px; border-bottom:1px solid #e9edf4; }}
+.top-five-week-heading h4 {{ margin:0; color:#38465e; font-size:12px; }}
+.top-five-week-heading span {{ color:var(--muted); font-size:10px; }}
+.top-five-list {{ display:grid; gap:11px; margin:10px 0 0; padding:0; list-style:none; }}
+.top-five-entry {{ display:grid; grid-template-columns:25px minmax(0,1fr) 38px;
+  align-items:center; gap:8px; }}
+.top-five-rank {{ display:grid; width:24px; height:24px; place-items:center;
+  border-radius:7px; color:#6558c9; background:#eeecff;
+  font:750 10px ui-monospace,SFMono-Regular,Menlo,monospace; }}
+.top-five-entry:first-child .top-five-rank {{ color:#32734a; background:#e7f5eb; }}
+.top-five-sector {{ min-width:0; }}
+.top-five-sector-heading {{ display:flex; align-items:center; justify-content:space-between;
+  gap:5px; margin-bottom:4px; }}
+.top-five-sector-heading a {{ overflow:hidden; color:#38465e; font-size:10px;
+  font-weight:700; text-decoration:none; text-overflow:ellipsis; white-space:nowrap; }}
+.top-five-sector-heading a:hover {{ color:var(--accent); text-decoration:underline; }}
+.rank-movement {{ flex:none; color:#778198; font-size:8px; font-weight:800; }}
+.rank-movement.up {{ color:#25824a; }}
+.rank-movement.down {{ color:#bd6b32; }}
+.rank-movement.new {{ color:#6558c9; }}
+.rank-movement.start {{ color:#8a93a6; }}
+.top-five-bar {{ height:5px; overflow:hidden; border-radius:99px; background:#e9edf5; }}
+.top-five-bar span {{ display:block; height:100%; min-width:3px; border-radius:99px;
+  background:linear-gradient(90deg,#7468f0,#a79eff); }}
+.top-five-market-caps {{ display:flex; flex-wrap:wrap; gap:4px; margin-top:5px; }}
+.top-five-market-caps .market-cap-badge {{ gap:4px; padding:3px 6px; font-size:8px; }}
+.top-five-market-caps .market-cap-badge strong {{ font-size:9px; }}
+.top-five-entry:first-child .top-five-bar span {{
+  background:linear-gradient(90deg,#3c9660,#8bcf9f); }}
+.top-five-count {{ color:#38465e; font-size:10px; font-weight:800; text-align:right; }}
+.weekly-all-sectors-heading {{ display:flex; justify-content:space-between;
+  align-items:baseline; gap:12px; margin:0 0 10px; }}
+.weekly-all-sectors-heading span {{ color:var(--muted); font-size:11px; }}
 .weekly-empty {{ padding:18px; border:1px dashed #d9deea; border-radius:12px;
   color:var(--muted); background:white; }}
 .weekly-footer {{ margin-top:22px; color:#818ba0; font-size:11px; }}
@@ -1117,6 +1289,11 @@ h1 {{ margin:6px 0 8px; font-size:clamp(27px,4vw,38px); line-height:1.15;
   .weekly-hero {{ padding:24px 20px; }}
   .weekly-card-heading {{ align-items:flex-start; padding:14px; }}
   .weekly-month-heading h2 {{ font-size:19px; }}
+  .top-five-chart {{ padding:14px; }}
+  .top-five-chart-heading {{ align-items:flex-start; flex-direction:column; gap:4px; }}
+  .top-five-weeks {{ grid-template-columns:1fr; }}
+  .weekly-all-sectors-heading {{ align-items:flex-start; flex-direction:column; gap:2px; }}
+  .weekly-rankings-month-heading {{ align-items:flex-start; flex-direction:column; gap:2px; }}
   .weekly-table th {{ padding:10px 12px; }}
   .weekly-table td {{ padding:11px 12px; }}
 }}
@@ -1133,7 +1310,12 @@ STOCK SCANNER <span style="color:#9099ab">/ WEEKLY RANKINGS</span></div>
 </section>
 <nav class="month-nav" aria-label="Jump to a month">
 <span class="month-nav-label">JUMP TO</span>{month_links}</nav>
-{month_sections}
+{month_charts}
+<section class='all-weekly-rankings' id='all-weekly-rankings'>
+<header class='weekly-all-sectors-heading'><div><h2>Complete weekly rankings</h2>
+<p>All sectors for every week, grouped by month.</p></div>
+<span>Newest weeks first</span></header>
+{month_rankings}</section>
 <footer class="weekly-footer">Each week includes only stocks observed during that week;
 stocks are not carried forward. Sector share is based on the sum of ranked sector counts
 for that week. Click a sector to open its month-specific stock list.</footer>
@@ -1187,6 +1369,9 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
                 status_classes.append("ignored")
             if symbol in invested_symbols:
                 status_classes.append("invested")
+            saved_note = html.escape(notes_lookup.get(symbol, ""))
+            if saved_note.strip() and not status_classes:
+                status_classes.append("has-note")
             row_class = "stock-row"
             if status_classes:
                 row_class += " " + " ".join(status_classes)
@@ -1198,7 +1383,6 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
             escaped_industry = html.escape(stock_details["industry"].title())
             market_cap = week["market_caps"].get(symbol, "")
             escaped_market_cap = html.escape(market_cap)
-            saved_note = html.escape(notes_lookup.get(symbol, ""))
             market_cap_cell = escaped_market_cap or "<span class='market-cap-missing'>—</span>"
             ignore_checked = " checked" if symbol in ignored_symbols else ""
             invest_checked = " checked" if symbol in invested_symbols else ""
@@ -1381,6 +1565,9 @@ h1 {{ margin:6px 0 4px; font-size:clamp(28px,5vw,42px); line-height:1.15;
 .stock-row.ignored .market-cap-cell,.stock-row.ignored .industry-cell {{
   color:#8892a4; }}
 .stock-row.ignored .stock-note-input {{ color:#8892a4; background:#f1f3f6; }}
+.stock-row.has-note td {{ background:#fff8e8; }}
+.stock-row.has-note .symbol-code {{ background:#fff8e8; }}
+.stock-row.has-note .stock-note-input {{ border-color:#e8c66c; background:#fffdf6; }}
 .stock-row.invested td {{ background:#f1faf4; }}
 .stock-row.invested .symbol-code {{ background:#f1faf4; }}
 .stock-row.invested .symbol-code a,.stock-row.invested .company-name {{
@@ -1437,6 +1624,15 @@ search.addEventListener("input", () => {{
 }});
 
 for (const form of document.querySelectorAll(".stock-note-form")) {{
+  const row = form.closest(".stock-row");
+  const noteInput = form.querySelector(".stock-note-input");
+  const updateNoteHighlight = () => {{
+    const hasNote = noteInput.value.trim() !== "";
+    const hasStatus = row.querySelector(".stock-ignore-input").checked
+      || row.querySelector(".stock-invest-input").checked;
+    row.classList.toggle("has-note", hasNote && !hasStatus);
+  }};
+  noteInput.addEventListener("input", updateNoteHighlight);
   form.addEventListener("submit", async event => {{
     event.preventDefault();
     const button = form.querySelector(".save-note-button");
@@ -1453,6 +1649,7 @@ for (const form of document.querySelectorAll(".stock-note-form")) {{
       }});
       const result = await response.json();
       if (!response.ok) throw new Error(result.detail || "The note could not be saved.");
+      updateNoteHighlight();
       status.textContent = result.removed
         ? "Note removed from workbook."
         : "Saved to ticker-master-data.xlsx.";
@@ -1490,9 +1687,19 @@ async function saveStockStatus(checkbox, statusClass, endpoint, payloadKey, succ
       investCheckbox.checked = result.invested;
       row.classList.toggle("ignored", result.ignored);
       row.classList.toggle("invested", result.invested);
+      row.classList.toggle(
+        "has-note",
+        row.querySelector(".stock-note-input").value.trim() !== ""
+          && !result.ignored && !result.invested
+      );
       status.textContent = result[payloadKey] ? successText : "Status removed";
     }} catch (error) {{
       checkbox.checked = !checked;
+      row.classList.toggle(
+        "has-note",
+        row.querySelector(".stock-note-input").value.trim() !== ""
+          && !ignoreCheckbox.checked && !investCheckbox.checked
+      );
       status.textContent = `Save failed: ${{error.message}}`;
       status.classList.add("error");
     }} finally {{

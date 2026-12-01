@@ -67,21 +67,27 @@ Industry names use title case. Market-cap labels come from the CSV's
 Stock notes are stored in a dedicated `Stock Notes` worksheet in
 `masterdata_excels/ticker-master-data.xlsx`, so notes also work for symbols not
 listed in its sector worksheets. Click **Save** for a note; saving an empty
-note removes that symbol's note entry. The **Ignore** checkbox immediately
-grays out the row and stores that symbol in a separate `Ignored Stocks`
-worksheet; unchecking it removes the entry. The mutually exclusive **Invest**
-checkbox stores invested symbols in an `Invested Stocks` worksheet and moves
-them to the top of each weekly stock grid; ignored symbols appear at the bottom.
+note removes that symbol's note entry. Rows with notes are highlighted in a
+soft amber color, except invested rows (which stay green) and ignored rows
+(which keep their gray styling). The **Ignore** checkbox immediately grays out
+the row and stores that symbol in a separate `Ignored Stocks` worksheet;
+unchecking it removes the entry. The mutually exclusive **Invest** checkbox
+stores invested symbols in an `Invested Stocks` worksheet and moves them to the
+top of each weekly stock grid; ignored symbols appear at the bottom. Notes do
+not change the row ordering.
 Symbol codes use larger, readable text, with horizontal table scrolling on
 narrow screens.
 
 The main dashboard links to **Weekly Sector Rankings**, which ranks every
 classified sector by distinct stocks for each populated week in those same
-months. Weeks and months are shown newest-first; stocks are counted only in the
-week they were scanned and are not carried forward. Each sector row also shows
-the weekly large-, mid-, and small-cap counts. The sector names link to their
-month-specific stock lists. Every displayed stock symbol links to its NSE
-chart on TradingView and opens in a new browser tab.
+months. The page shows top-five bar charts for all three months first, with
+weeks in calendar order and rank movement for sectors that remain in the top
+five. Months are shown newest-first. Complete all-sector weekly rankings follow
+the charts, grouped by month and newest-week-first. Stocks are counted only in
+the week they were scanned and are not carried forward.
+Each sector row also shows the weekly large-, mid-, and small-cap counts. The
+sector names link to their month-specific stock lists. Every displayed stock
+symbol links to its NSE chart on TradingView and opens in a new browser tab.
 
 Start it from the repository root:
 
