@@ -29,7 +29,7 @@ def get_kite_client() -> KiteConnect:
     if not access_token:
         raise RuntimeError(
             "No valid Zerodha access token for today. Complete today's login "
-            "through the portfolio app, then try again."
+            "through the sector dashboard, then try again."
         )
 
     kite_client = KiteConnect(api_key=api_key, proxies=get_static_ip_proxies())

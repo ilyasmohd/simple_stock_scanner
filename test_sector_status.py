@@ -6,16 +6,20 @@ import csv
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fastapi import HTTPException
 from openpyxl import Workbook, load_workbook
+from zerodha_session import router as zerodha_session_router
 
 from sector_status import (
     _render_month,
     _render_weekly_top_five_chart,
+    app,
     build_sector_summary,
     home,
+    invested_stocks,
+    load_latest_stock_classifications,
     load_industry_lookup,
     load_stock_details_lookup,
     load_stock_ignores,
@@ -32,6 +36,7 @@ from sector_status import (
     update_stock_investment,
     update_stock_note,
     weekly_sector_rankings,
+    zerodha_portfolio,
 )
 
 
@@ -185,9 +190,27 @@ class BuildSectorSummaryTests(unittest.TestCase):
             home_page = home()
             weekly_page = weekly_sector_rankings()
         self.assertIn('href="/weekly-sector-rankings"', home_page.body.decode())
+        self.assertIn('href="/short-listed-stocks"', home_page.body.decode())
+        self.assertIn('href="/zerodha-portfolio"', home_page.body.decode())
+        self.assertNotIn("127.0.0.1:8000", home_page.body.decode())
 
         weekly_html = weekly_page.body.decode()
         self.assertIn("Weekly Sector Rankings", weekly_html)
+        self.assertIn("max-width:1920px", weekly_html)
+        self.assertIn("minmax(280px,1fr)", weekly_html)
+        self.assertNotIn(
+            ".top-five-chart-heading h3,.weekly-all-sectors-heading h3 {",
+            weekly_html,
+        )
+        self.assertIn(
+            ".top-five-week-heading h4 { margin:0; color:#38465e; font-size:15px; }",
+            weekly_html,
+        )
+        self.assertIn(
+            ".top-five-sector-heading a { overflow:hidden; color:#38465e; "
+            "font-size:13px;",
+            weekly_html,
+        )
         self.assertIn("Relative size", weekly_html)
         self.assertIn("Sector and market-cap mix", weekly_html)
         november_chart_start = weekly_html.index(
@@ -389,6 +412,41 @@ class BuildSectorSummaryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Sector"):
             build_sector_summary(self.csv_path)
 
+    def test_invested_stock_details_use_latest_classified_sector_and_market_cap(
+        self,
+    ) -> None:
+        self.write_csv(
+            [
+                {
+                    "Date": "05-11-2026 9:30 pm",
+                    "Symbol": "AAA",
+                    "Marketcapname": "Largecap",
+                    "Sector": "Technology",
+                },
+                {
+                    "Date": "05-09-2026 9:30 pm",
+                    "Symbol": "AAA",
+                    "Marketcapname": "Midcap",
+                    "Sector": "Healthcare",
+                },
+                {
+                    "Date": "06-11-2026 9:30 pm",
+                    "Symbol": "BBB",
+                    "Marketcapname": "Largecap",
+                    "Sector": "Indices",
+                },
+            ]
+        )
+
+        details = load_latest_stock_classifications(
+            {"AAA", "BBB", "MISSING"}, self.csv_path
+        )
+
+        self.assertEqual(
+            details,
+            {"AAA": {"sector": "Technology", "market_cap": "Large Cap"}},
+        )
+
     def test_counts_unclassified_symbols_without_including_them_in_sector_ranks(self) -> None:
         self.write_csv(
             [
@@ -508,6 +566,56 @@ class WeeklyTopFiveChartTests(unittest.TestCase):
             "title='Moved up 1 rank(s) since the previous populated week'>↑1",
             chart,
         )
+
+
+class InvestedStocksPageTests(unittest.TestCase):
+    def test_page_shows_metadata_notes_and_investment_controls(self) -> None:
+        with (
+            patch("sector_status.load_stock_investments", return_value={"AAA", "BBB"}),
+            patch(
+                "sector_status.load_latest_stock_classifications",
+                return_value={
+                    "AAA": {
+                        "sector": "Healthcare",
+                        "market_cap": "Large Cap",
+                    }
+                },
+            ),
+            patch(
+                "sector_status.load_stock_notes",
+                return_value={"AAA": "Review <quarterly> & risk"},
+            ),
+        ):
+            page = invested_stocks()
+
+        page_html = page.body.decode()
+        self.assertIn("<title>Invested Stocks | Stock Scanner</title>", page_html)
+        self.assertIn("href='https://www.tradingview.com/chart/?symbol=NSE%3AAAA'", page_html)
+        self.assertIn("<td class='investment-sector'>Healthcare</td>", page_html)
+        self.assertIn(
+            "<span class='market-cap-pill large-cap'>Large Cap</span>", page_html
+        )
+        self.assertIn("Review &lt;quarterly&gt; &amp; risk", page_html)
+        self.assertIn(
+            "class='investment-toggle' type='checkbox' data-symbol='AAA' checked",
+            page_html,
+        )
+        self.assertIn("<td class='investment-sector'>—</td>", page_html)
+        self.assertIn("<span class='market-cap-pill '>—</span>", page_html)
+        self.assertIn('fetch("/api/stock-notes"', page_html)
+        self.assertIn('fetch("/api/stock-investments"', page_html)
+
+    def test_empty_page_prompts_to_invest_from_a_sector_page(self) -> None:
+        with (
+            patch("sector_status.load_stock_investments", return_value=set()),
+            patch("sector_status.load_stock_notes", return_value={}),
+        ):
+            page = invested_stocks()
+
+        page_html = page.body.decode()
+        self.assertIn("No active investments yet", page_html)
+        self.assertIn("Mark a stock as Invest in any sector page", page_html)
+        self.assertIn('id="investment-table-wrap" class="investment-table-wrap" hidden', page_html)
 
 
 class StockNotePersistenceTests(unittest.TestCase):
@@ -663,6 +771,67 @@ class StockNotePersistenceTests(unittest.TestCase):
         self.assertFalse(restored["ignored"])
         self.assertEqual(load_stock_ignores(self.workbook_path), set())
         self.assertEqual(load_stock_investments(self.workbook_path), set())
+
+
+class ZerodhaPortfolioTests(unittest.TestCase):
+    def test_dashboard_app_serves_portfolio_and_kite_login_routes(self) -> None:
+        app_paths = {
+            route.path for route in app.router.routes if hasattr(route, "path")
+        }
+        session_paths = {route.path for route in zerodha_session_router.routes}
+
+        self.assertIn("/zerodha-portfolio", app_paths)
+        self.assertIn("/login", session_paths)
+        self.assertIn("/callback", session_paths)
+
+    def test_portfolio_displays_holdings_from_kite_in_the_sector_app(self) -> None:
+        kite = Mock()
+        kite.holdings.return_value = [
+            {
+                "tradingsymbol": "AAA",
+                "quantity": 3,
+                "t1_quantity": 0,
+                "average_price": 12.5,
+                "pnl": 7.25,
+                "authorised_date": "2026-11-28",
+            }
+        ]
+        with (
+            patch("sector_status.get_todays_access_token", return_value="token"),
+            patch("sector_status.get_kite_client", return_value=kite),
+            patch(
+                "sector_status.load_latest_stock_classifications",
+                return_value={"AAA": {"sector": "Healthcare"}},
+            ),
+            patch(
+                "sector_status.load_stock_details_lookup",
+                return_value={
+                    "AAA": {"name": "Acme Health", "industry": "medical devices"}
+                },
+            ),
+        ):
+            response = zerodha_portfolio()
+
+        page = response.body.decode()
+        self.assertIn("AAA", page)
+        self.assertIn("Acme Health", page)
+        self.assertIn("Healthcare", page)
+        self.assertIn("Medical Devices", page)
+        self.assertIn("+₹7.25", page)
+        self.assertIn("₹37.50", page)
+        self.assertIn("Not provided", page)
+        self.assertNotIn("2026-11-28", page)
+
+    def test_portfolio_redirects_to_login_when_no_daily_token_exists(self) -> None:
+        with (
+            patch("sector_status.get_todays_access_token", return_value=None),
+            patch("sector_status.get_kite_client") as get_kite_client,
+        ):
+            response = zerodha_portfolio()
+
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.headers["location"], "/login")
+        get_kite_client.assert_not_called()
 
 
 if __name__ == "__main__":

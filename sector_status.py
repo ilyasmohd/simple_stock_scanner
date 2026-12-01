@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import math
 import os
 import tempfile
 import threading
@@ -14,14 +15,18 @@ from urllib.parse import quote
 import pandas as pd
 import uvicorn
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from kiteconnect.exceptions import KiteException, TokenException
 from openpyxl import load_workbook
 from pydantic import BaseModel
+from zerodha_sell import get_kite_client
+from zerodha_session import get_todays_access_token, router as zerodha_session_router
 
 
 APP_HOST = "127.0.0.1"
 APP_PORT = 8001
 APP_URL = f"http://{APP_HOST}:{APP_PORT}"
+ZERODHA_PORTFOLIO_PATH = "/zerodha-portfolio"
 CSV_PATH = (
     Path(__file__).resolve().parent
     / "chartink_csv"
@@ -48,6 +53,7 @@ MARKET_CAP_LABELS = {
 }
 
 app = FastAPI(title="Sector Status Dashboard")
+app.include_router(zerodha_session_router)
 MASTERDATA_WRITE_LOCK = threading.Lock()
 
 
@@ -335,8 +341,8 @@ def _normalize_market_caps(data: pd.DataFrame) -> pd.Series:
     return normalized.map(MARKET_CAP_LABELS).fillna("")
 
 
-def build_sector_summary(csv_path: Path = CSV_PATH) -> dict[str, Any]:
-    """Rank sectors by distinct symbols for the latest three data months."""
+def _load_backtest_data(csv_path: Path) -> pd.DataFrame:
+    """Load and normalize scan rows used by the sector dashboard."""
     data = pd.read_csv(csv_path, encoding="utf-8-sig")
     missing_columns = sorted(REQUIRED_COLUMNS.difference(data.columns))
     if missing_columns:
@@ -360,6 +366,7 @@ def build_sector_summary(csv_path: Path = CSV_PATH) -> dict[str, Any]:
     normalized_sectors = data["Sector"].astype("string").str.strip()
     normalized_sectors = normalized_sectors.mask(normalized_sectors.eq(""))
     data = data.assign(
+        _date=parsed_dates,
         _month=parsed_dates.dt.to_period("M"),
         _week=parsed_dates.dt.to_period("W-SUN"),
         Symbol=normalized_symbols,
@@ -372,6 +379,38 @@ def build_sector_summary(csv_path: Path = CSV_PATH) -> dict[str, Any]:
         raise ValueError(
             f"The backtest CSV contains {invalid_symbol_count} row(s) without a symbol."
         )
+    return data
+
+
+def load_latest_stock_classifications(
+    invested_symbols: set[str], csv_path: Path = CSV_PATH
+) -> dict[str, dict[str, str]]:
+    """Find each symbol's latest non-Indices sector and market cap."""
+    if not invested_symbols:
+        return {}
+
+    data = _load_backtest_data(csv_path)
+    is_indices = data["Sector"].str.casefold().eq("indices").fillna(False)
+    invested_rows = data[
+        data["Symbol"].isin(invested_symbols)
+        & data["Sector"].notna()
+        & ~is_indices
+    ]
+    latest_rows = invested_rows.sort_values("_date", kind="stable").drop_duplicates(
+        "Symbol", keep="last"
+    )
+    return {
+        str(row.Symbol): {
+            "sector": str(row.Sector),
+            "market_cap": str(row.MarketCap or ""),
+        }
+        for row in latest_rows.itertuples(index=False)
+    }
+
+
+def build_sector_summary(csv_path: Path = CSV_PATH) -> dict[str, Any]:
+    """Rank sectors by distinct symbols for the latest three data months."""
+    data = _load_backtest_data(csv_path)
 
     month_periods = pd.period_range(
         end=data["_month"].max(), periods=3, freq="M"
@@ -1038,7 +1077,10 @@ h1 {{ margin:7px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.13;
 <body><main class="shell">
 <header class="topbar"><div class="brand"><span class="brand-mark">S</span>
 <span>STOCK SCANNER <span style="color:#9099ab">/ SECTOR PULSE</span></span></div>
-<div class="actions"><a class="weekly-button" href="/weekly-sector-rankings">
+<div class="actions"><a class="weekly-button" href="{ZERODHA_PORTFOLIO_PATH}">
+Zerodha Portfolio</a>
+<a class="weekly-button" href="/short-listed-stocks">
+Short Listed Stocks</a><a class="weekly-button" href="/weekly-sector-rankings">
 Weekly Sector Rankings</a><a class="refresh" href="/">Refresh data</a></div></header>
 <section class="hero"><div><span class="eyebrow">BACKTEST SECTOR OVERVIEW</span>
 <h1>Where the stocks are.</h1>
@@ -1056,6 +1098,245 @@ Weekly Sector Rankings</a><a class="refresh" href="/">Refresh data</a></div></he
 <section class="months" aria-label="Monthly sector rankings">{month_cards}</section>
 <footer class="footer">Counts are distinct symbols per sector within each month. Sector share is the proportion of all sector stock counts that month. Missing sector classifications are excluded and noted on each month.
 &nbsp;·&nbsp; <a href="/api/sector-summary">View dashboard data (JSON)</a></footer>
+</main></body></html>"""
+    )
+
+
+def _zerodha_number(value: Any) -> float | None:
+    """Convert an account value to a finite number for display."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _format_zerodha_amount(value: float | None) -> str:
+    """Format a rupee amount or show that the account did not provide one."""
+    if value is None:
+        return "—"
+    return f"₹{value:,.2f}"
+
+
+def _render_zerodha_holding(
+    holding: dict[str, Any],
+    sector: str,
+    details: dict[str, str],
+) -> tuple[str, float | None, float | None]:
+    """Render one Kite holding row and return its cost and P&L."""
+    symbol = str(holding.get("tradingsymbol") or "").strip().upper()
+    company_name = details.get("name", "")
+    escaped_name = html.escape(company_name) if company_name else "Name unavailable"
+    escaped_sector = html.escape(sector) if sector else "—"
+    industry = details.get("industry", "")
+    escaped_industry = html.escape(industry.title()) if industry else "—"
+
+    quantity = (_zerodha_number(holding.get("quantity")) or 0) + (
+        _zerodha_number(holding.get("t1_quantity")) or 0
+    )
+    average_price = _zerodha_number(holding.get("average_price"))
+    invested_amount = (
+        average_price * quantity if average_price is not None else None
+    )
+    pnl = _zerodha_number(holding.get("pnl"))
+    if pnl is None:
+        pnl_class, pnl_label, pnl_display = "unavailable", "Unavailable", "—"
+    else:
+        pnl_class = "profit" if pnl > 0 else "loss" if pnl < 0 else "even"
+        pnl_label = "Profit" if pnl > 0 else "Loss" if pnl < 0 else "Break-even"
+        sign = "+" if pnl > 0 else "-" if pnl < 0 else ""
+        pnl_display = f"{sign}{_format_zerodha_amount(abs(pnl))}"
+
+    row_html = (
+        "<tr>"
+        f"<td class='symbol'>{_render_tradingview_link(symbol)}</td>"
+        f"<td class='company'>{escaped_name}</td>"
+        f"<td>{escaped_sector}</td><td>{escaped_industry}</td>"
+        "<td class='buy-date' title='The original purchase date is not provided "
+        "by Zerodha holdings.'>Not provided</td>"
+        f"<td><span class='pnl-badge {pnl_class}'>{pnl_label}</span>"
+        f"<strong class='pnl-value {pnl_class}'>{pnl_display}</strong></td>"
+        "<td><strong class='invested-value'>"
+        f"{_format_zerodha_amount(invested_amount)}</strong>"
+        f"<span class='quantity'>{quantity:,.0f} shares × "
+        f"{_format_zerodha_amount(average_price)} avg.</span></td></tr>"
+    )
+    return row_html, invested_amount, pnl
+
+
+@app.get(ZERODHA_PORTFOLIO_PATH, response_class=HTMLResponse)
+def zerodha_portfolio() -> Response:
+    """Display Zerodha holdings within the sector dashboard application."""
+    if get_todays_access_token() is None:
+        return RedirectResponse("/login", status_code=303)
+
+    try:
+        holdings = get_kite_client().holdings()
+    except TokenException:
+        return RedirectResponse("/login", status_code=303)
+    except KiteException as error:
+        return HTMLResponse(
+            "<!doctype html><html lang='en'><meta charset='utf-8'>"
+            "<title>Zerodha Portfolio</title><body><main>"
+            "<h1>Unable to load Zerodha holdings</h1>"
+            f"<p>{html.escape(str(error), quote=True)}</p>"
+            "<a href='/login'>Refresh Zerodha login</a>"
+            "</main></body></html>",
+            status_code=502,
+        )
+
+    active_holdings = []
+    for holding in holdings:
+        symbol = str(holding.get("tradingsymbol") or "").strip().upper()
+        quantity = (_zerodha_number(holding.get("quantity")) or 0) + (
+            _zerodha_number(holding.get("t1_quantity")) or 0
+        )
+        if symbol and quantity > 0:
+            active_holdings.append(holding)
+
+    symbols = {
+        str(holding.get("tradingsymbol") or "").strip().upper()
+        for holding in active_holdings
+    }
+    classifications = load_latest_stock_classifications(symbols)
+    stock_details = load_stock_details_lookup()
+    active_holdings.sort(
+        key=lambda holding: (
+            classifications.get(
+                str(holding.get("tradingsymbol") or "").strip().upper(), {}
+            ).get("sector", "Unknown").casefold(),
+            str(holding.get("tradingsymbol") or "").strip().upper(),
+        )
+    )
+
+    rows = []
+    invested_total = 0.0
+    pnl_total = 0.0
+    complete_invested_total = True
+    complete_pnl_total = True
+    for holding in active_holdings:
+        symbol = str(holding.get("tradingsymbol") or "").strip().upper()
+        row_html, invested_amount, pnl = _render_zerodha_holding(
+            holding,
+            classifications.get(symbol, {}).get("sector", ""),
+            stock_details.get(symbol, {}),
+        )
+        rows.append(row_html)
+        if invested_amount is None:
+            complete_invested_total = False
+        else:
+            invested_total += invested_amount
+        if pnl is None:
+            complete_pnl_total = False
+        else:
+            pnl_total += pnl
+
+    if not rows:
+        rows.append(
+            "<tr><td class='empty' colspan='7'>No active delivery holdings found.</td></tr>"
+        )
+    invested_display = (
+        _format_zerodha_amount(invested_total)
+        if complete_invested_total and active_holdings
+        else "—"
+    )
+    pnl_display = (
+        _format_zerodha_amount(pnl_total)
+        if complete_pnl_total and active_holdings
+        else "—"
+    )
+    pnl_class = "profit" if pnl_total > 0 else "loss" if pnl_total < 0 else "even"
+    profit_count = sum(
+        1 for holding in active_holdings if (_zerodha_number(holding.get("pnl")) or 0) > 0
+    )
+    return HTMLResponse(
+        f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#101b2d">
+<title>Zerodha Portfolio | Stock Scanner</title>
+<style>
+:root {{ --ink:#17243a; --muted:#758198; --line:#e7ebf1; --accent:#6558e8;
+  --mint:#c5f36b; --paper:#f4f6fb; }}
+* {{ box-sizing:border-box; }}
+body {{ margin:0; color:var(--ink); background:var(--paper);
+  font:15px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }}
+a {{ color:inherit; }}
+.shell {{ max-width:1500px; margin:auto; padding:28px clamp(16px,3vw,42px) 55px; }}
+.topbar {{ display:flex; justify-content:space-between; align-items:center; gap:16px; }}
+.brand {{ display:flex; align-items:center; gap:10px; font-size:12px; font-weight:800; }}
+.brand-mark {{ display:grid; width:35px; height:35px; place-items:center;
+  border-radius:11px; color:var(--mint); background:var(--ink); }}
+.back {{ color:#5f58c2; font-size:12px; font-weight:750; text-decoration:none; }}
+.hero {{ display:flex; justify-content:space-between; align-items:flex-end; gap:24px;
+  margin:23px 0 17px; padding:29px 32px; border-radius:19px; color:white;
+  background:radial-gradient(ellipse at 87% 14%,#414b82 0,transparent 38%),#101b2d;
+  box-shadow:0 16px 38px #1926441f; }}
+.eyebrow {{ color:#b3bad0; font-size:10px; font-weight:800; letter-spacing:1.5px; }}
+h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,39px); line-height:1.15; }}
+.hero p {{ margin:0; color:#c5ccdd; }}
+.count {{ min-width:140px; padding:13px 18px; border:1px solid #ffffff24;
+  border-radius:13px; background:#ffffff0b; text-align:center; }}
+.count strong {{ display:block; color:var(--mint); font-size:28px; line-height:1.1; }}
+.count span {{ color:#c5ccdd; font-size:11px; }}
+.metrics {{ display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin-bottom:18px; }}
+.metric {{ padding:14px 17px; border:1px solid var(--line); border-radius:13px; background:white; }}
+.metric span {{ display:block; color:var(--muted); font-size:11px; }}
+.metric strong {{ display:block; margin-top:3px; font-size:19px; }}
+.metric strong.profit {{ color:#26814a; }} .metric strong.loss {{ color:#c04848; }}
+.note {{ margin:0 0 12px; color:var(--muted); font-size:11px; }}
+.table-wrap {{ overflow-x:auto; border:1px solid var(--line); border-radius:14px;
+  background:white; box-shadow:0 6px 18px #25334b08; }}
+table {{ width:100%; min-width:1080px; border-collapse:collapse; text-align:left; }}
+th {{ padding:13px 14px; color:#758198; background:#f8f9fc; font-size:10px;
+  font-weight:800; letter-spacing:.8px; text-transform:uppercase; }}
+td {{ padding:13px 14px; border-top:1px solid #edf0f5; color:#44516a; vertical-align:middle; }}
+tbody tr:hover {{ background:#fbfcff; }}
+.symbol {{ min-width:105px; font:750 14px ui-monospace,SFMono-Regular,Menlo,monospace; }}
+.symbol a {{ color:#293750; text-decoration:none; }}
+.symbol a:hover {{ color:var(--accent); text-decoration:underline; }}
+.company {{ min-width:175px; font-weight:650; }}
+.buy-date,.quantity {{ color:var(--muted); font-size:10px; white-space:nowrap; }}
+.pnl-badge {{ display:inline-flex; margin-right:7px; padding:4px 8px; border:1px solid;
+  border-radius:999px; font-size:9px; font-weight:800; white-space:nowrap; }}
+.pnl-badge.profit {{ border-color:#cce8d6; color:#277947; background:#eff9f2; }}
+.pnl-badge.loss {{ border-color:#f0d2d2; color:#b53d44; background:#fff3f3; }}
+.pnl-badge.even,.pnl-badge.unavailable {{ border-color:#e0e5ee; color:#69758c; background:#f7f8fc; }}
+.pnl-value,.invested-value {{ color:#293750; font-size:12px; white-space:nowrap; }}
+.pnl-value.profit {{ color:#26814a; }} .pnl-value.loss {{ color:#c04848; }}
+.quantity {{ display:block; margin-top:3px; }}
+.empty {{ padding:35px; color:var(--muted); text-align:center; }}
+.footer {{ margin-top:12px; color:#8791a5; font-size:10px; }}
+@media(max-width:650px) {{
+  .shell {{ padding:19px 13px 38px; }}
+  .hero {{ align-items:flex-start; flex-direction:column; padding:23px 19px; }}
+  .count {{ width:100%; text-align:left; }}
+  .metrics {{ grid-template-columns:1fr; gap:8px; }}
+}}
+</style></head>
+<body><main class="shell">
+<header class="topbar"><div class="brand"><span class="brand-mark">S</span>
+STOCK SCANNER <span style="color:#9099ab">/ ZERODHA PORTFOLIO</span></div>
+<a class="back" href="/">← Back to dashboard</a></header>
+<section class="hero"><div><span class="eyebrow">LIVE DELIVERY HOLDINGS</span>
+<h1>Your Zerodha portfolio</h1>
+<p>Symbols and account values from Kite, enriched with your scanner's company and sector data.</p>
+</div><div class="count"><strong>{len(active_holdings):,}</strong><span>active holdings</span></div></section>
+<section class="metrics" aria-label="Portfolio summary">
+<div class="metric"><span>Invested amount</span><strong>{invested_display}</strong></div>
+<div class="metric"><span>Net profit / loss</span>
+<strong class="{pnl_class}">{pnl_display}</strong></div>
+<div class="metric"><span>Stocks in profit</span><strong>{profit_count:,}</strong></div>
+</section>
+<p class="note">Buy dates are not included in Zerodha's holdings response. Invested amount is
+average price multiplied by active quantity.</p>
+<div class="table-wrap"><table><thead><tr>
+<th scope="col">Symbol</th><th scope="col">Name</th><th scope="col">Sector</th>
+<th scope="col">Industry</th><th scope="col">Buy date</th>
+<th scope="col">Profit / loss</th><th scope="col">Invested amount</th>
+</tr></thead><tbody>{''.join(rows)}</tbody></table></div>
+<footer class="footer">Holdings and P&amp;L are returned by Zerodha Kite. Names, sectors and industries
+are matched from the local stock master and latest scan data.</footer>
 </main></body></html>"""
     )
 
@@ -1129,6 +1410,235 @@ def update_stock_investment(update: StockInvestUpdate) -> dict[str, Any]:
     }
 
 
+@app.get("/short-listed-stocks", response_class=HTMLResponse)
+def invested_stocks() -> HTMLResponse:
+    """Show invested stocks with editable notes and investment controls."""
+    invested_symbols = load_stock_investments()
+    details_lookup = load_latest_stock_classifications(invested_symbols)
+    notes_lookup = load_stock_notes()
+    ordered_symbols = sorted(
+        invested_symbols,
+        key=lambda symbol: (
+            details_lookup.get(symbol, {}).get("sector", "Unknown").casefold(),
+            symbol,
+        ),
+    )
+    rows = []
+    for symbol in ordered_symbols:
+        details = details_lookup.get(symbol, {})
+        sector = details.get("sector", "")
+        market_cap = details.get("market_cap", "")
+        cap_class = market_cap.casefold().replace(" ", "-")
+        escaped_symbol = html.escape(symbol, quote=True)
+        escaped_sector = html.escape(sector) if sector else "—"
+        escaped_market_cap = html.escape(market_cap) if market_cap else "—"
+        saved_note = html.escape(notes_lookup.get(symbol, ""))
+        rows.append(
+            f"<tr class='investment-row' data-symbol='{escaped_symbol}'>"
+            f"<td class='investment-symbol'>{_render_tradingview_link(symbol)}</td>"
+            f"<td class='investment-sector'>{escaped_sector}</td>"
+            "<td class='investment-market-cap'>"
+            f"<span class='market-cap-pill {cap_class}'>"
+            f"{escaped_market_cap}</span></td>"
+            "<td class='investment-notes'><form class='investment-note-form' "
+            f"data-symbol='{escaped_symbol}'>"
+            f"<textarea class='investment-note-input' rows='2' "
+            f"aria-label='Note for {escaped_symbol}' "
+            "placeholder='Add a note about this investment'>"
+            f"{saved_note}</textarea>"
+            "<button class='investment-save-button' type='submit'>Save note</button>"
+            "<span class='investment-note-status' aria-live='polite'></span>"
+            "</form></td>"
+            "<td class='investment-action'><label>"
+            f"<input class='investment-toggle' type='checkbox' "
+            f"data-symbol='{escaped_symbol}' checked> Invested</label>"
+            "<span class='investment-status' aria-live='polite'></span>"
+            "</td></tr>"
+        )
+    rows_html = "".join(rows)
+    empty_hidden = " hidden" if ordered_symbols else ""
+    table_hidden = " hidden" if not ordered_symbols else ""
+    return HTMLResponse(
+        f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#101b2d">
+<title>Invested Stocks | Stock Scanner</title>
+<style>
+:root {{ color-scheme:light; --ink:#17243a; --muted:#758198; --line:#e7ebf1;
+  --accent:#6558e8; --mint:#c5f36b; --paper:#f4f6fb; }}
+* {{ box-sizing:border-box; }}
+body {{ margin:0; background:var(--paper); color:var(--ink);
+  font:15px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }}
+a {{ color:inherit; }}
+.invest-shell {{ width:100%; max-width:1420px; margin:auto;
+  padding:30px clamp(18px,3vw,44px) 60px; }}
+.invest-topbar {{ display:flex; justify-content:space-between; align-items:center;
+  gap:16px; }}
+.invest-brand {{ display:flex; align-items:center; gap:11px; font-size:13px;
+  font-weight:800; letter-spacing:.3px; }}
+.brand-mark {{ width:36px; height:36px; display:grid; place-items:center;
+  border-radius:11px; background:var(--ink); color:var(--mint); font-weight:900; }}
+.invest-back {{ color:#5f58c2; font-size:12px; font-weight:750; text-decoration:none; }}
+.invest-hero {{ display:flex; justify-content:space-between; align-items:flex-end;
+  gap:24px; margin:24px 0 22px; padding:31px 35px; border-radius:20px;
+  color:white; background:radial-gradient(ellipse at 87% 14%,#414b82 0,transparent 38%),#101b2d;
+  box-shadow:0 16px 38px #1926441f; }}
+.invest-eyebrow {{ color:#b3bad0; font-size:10px; font-weight:800; letter-spacing:1.5px; }}
+h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
+  letter-spacing:-1.3px; }}
+.invest-hero p {{ max-width:720px; margin:0; color:#c5ccdd; }}
+.invest-total {{ min-width:150px; padding:15px 20px; border:1px solid #ffffff24;
+  border-radius:13px; background:#ffffff0b; text-align:center; }}
+.invest-total strong {{ display:block; color:var(--mint); font-size:29px; line-height:1.1; }}
+.invest-total span {{ color:#c5ccdd; font-size:11px; }}
+.invest-toolbar {{ display:flex; justify-content:space-between; align-items:baseline;
+  gap:14px; margin-bottom:12px; }}
+.invest-toolbar h2 {{ margin:0; font-size:18px; }}
+.invest-toolbar p {{ margin:3px 0 0; color:var(--muted); font-size:12px; }}
+.investment-table-wrap {{ overflow-x:auto; border:1px solid var(--line);
+  border-radius:14px; background:white; box-shadow:0 6px 18px #25334b08; }}
+.investment-table {{ width:100%; min-width:900px; border-collapse:collapse; text-align:left; }}
+.investment-table th {{ padding:13px 15px; color:#758198; background:#f8f9fc;
+  font-size:10px; font-weight:800; letter-spacing:.8px; text-transform:uppercase; }}
+.investment-table td {{ padding:12px 15px; border-top:1px solid #edf0f5;
+  color:#44516a; vertical-align:middle; }}
+.investment-symbol {{ width:13%; font:750 15px ui-monospace,SFMono-Regular,Menlo,monospace; }}
+.investment-symbol a {{ color:#293750; text-decoration:none; }}
+.investment-symbol a:hover {{ color:var(--accent); text-decoration:underline; }}
+.investment-sector {{ width:18%; font-weight:700; }}
+.investment-market-cap {{ width:14%; }}
+.market-cap-pill {{ display:inline-flex; padding:5px 9px; border:1px solid #dfe4ed;
+  border-radius:999px; color:#64718a; background:#f7f8fc; font-size:10px;
+  font-weight:750; white-space:nowrap; }}
+.market-cap-pill.large-cap {{ border-color:#d6d0ff; color:#5144b8; background:#f4f2ff; }}
+.market-cap-pill.mid-cap {{ border-color:#cce3f6; color:#28638b; background:#f0f8ff; }}
+.market-cap-pill.small-cap {{ border-color:#cee8d8; color:#32734a; background:#f1faf4; }}
+.investment-notes {{ min-width:350px; }}
+.investment-note-form {{ display:grid; grid-template-columns:minmax(0,1fr) auto;
+  align-items:center; gap:6px; }}
+.investment-note-input {{ min-height:46px; width:100%; resize:vertical; padding:7px 9px;
+  border:1px solid #dce2ed; border-radius:9px; outline:none; color:var(--ink);
+  background:#fcfdff; font:inherit; font-size:12px; line-height:1.4; }}
+.investment-note-input:focus {{ border-color:#9c94ef; box-shadow:0 0 0 3px #7569ed1c; }}
+.investment-save-button {{ padding:7px 10px; border:1px solid #c9c4f4;
+  border-radius:8px; color:#5148b5; background:#f7f6ff; font:inherit;
+  font-size:10px; font-weight:750; cursor:pointer; }}
+.investment-save-button:hover {{ border-color:#9289ed; background:#eeecff; }}
+.investment-save-button:disabled {{ cursor:wait; opacity:.65; }}
+.investment-note-status {{ grid-column:1/-1; min-height:12px; color:#32734a; font-size:10px; }}
+.investment-note-status:empty {{ display:none; }}
+.investment-note-status.error,.investment-status.error {{ color:#b33d45; }}
+.investment-action {{ width:130px; }}
+.investment-action label {{ display:inline-flex; align-items:center; gap:7px;
+  color:#32734a; font-size:11px; font-weight:750; cursor:pointer; white-space:nowrap; }}
+.investment-toggle {{ width:16px; height:16px; accent-color:#318354; cursor:pointer; }}
+.investment-toggle:disabled {{ cursor:wait; }}
+.investment-status {{ display:block; min-height:12px; margin-top:3px;
+  color:#32734a; font-size:9px; }}
+.investment-empty {{ padding:35px 20px; border:1px dashed #d9deea; border-radius:14px;
+  color:var(--muted); background:white; text-align:center; }}
+.investment-empty strong {{ display:block; margin-bottom:4px; color:#38465e; font-size:16px; }}
+.investment-empty[hidden],.investment-table-wrap[hidden] {{ display:none; }}
+@media(max-width:650px) {{
+  .invest-shell {{ padding:20px 14px 40px; }}
+  .invest-hero {{ align-items:flex-start; flex-direction:column; padding:24px 21px; }}
+  .invest-total {{ width:100%; text-align:left; }}
+  .investment-table th,.investment-table td {{ padding:10px; }}
+}}
+</style></head>
+<body><main class="invest-shell">
+<header class="invest-topbar"><div class="invest-brand"><span class="brand-mark">S</span>
+STOCK SCANNER <span style="color:#9099ab">/ INVESTED STOCKS</span></div>
+<a class="invest-back" href="/">← Back to dashboard</a></header>
+<section class="invest-hero"><div><span class="invest-eyebrow">YOUR SELECTED STOCKS</span>
+<h1>Invested stocks</h1>
+<p>One place to review your selected stocks across sectors, update notes, or remove an investment.</p>
+</div><div class="invest-total"><strong id="invested-count">{len(ordered_symbols):,}</strong>
+<span>Short Listed stocks</span></div></section>
+<section class="invest-toolbar"><div><h2>Investment list</h2>
+<p>Sector and market cap reflect each stock's latest classified scan.</p></div></section>
+<div id="investment-table-wrap" class="investment-table-wrap"{table_hidden}>
+<table class="investment-table"><thead><tr>
+<th scope="col">Symbol</th><th scope="col">Sector</th><th scope="col">Market cap</th>
+<th scope="col">Notes</th><th scope="col">Invest</th></tr></thead>
+<tbody>{rows_html}</tbody></table></div>
+<div id="investment-empty" class="investment-empty"{empty_hidden}>
+<strong>No active investments yet</strong>
+Mark a stock as Invest in any sector page and it will appear here.</div>
+</main>
+<script>
+for (const form of document.querySelectorAll(".investment-note-form")) {{
+  form.addEventListener("submit", async event => {{
+    event.preventDefault();
+    const button = form.querySelector(".investment-save-button");
+    const status = form.querySelector(".investment-note-status");
+    const note = form.querySelector(".investment-note-input").value;
+    status.textContent = "Saving...";
+    status.classList.remove("error");
+    button.disabled = true;
+    try {{
+      const response = await fetch("/api/stock-notes", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ symbol: form.dataset.symbol, note }})
+      }});
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || "The note could not be saved.");
+      status.textContent = result.removed ? "Note removed." : "Note saved.";
+    }} catch (error) {{
+      status.textContent = `Save failed: ${{error.message}}`;
+      status.classList.add("error");
+    }} finally {{
+      button.disabled = false;
+    }}
+  }});
+}}
+
+for (const checkbox of document.querySelectorAll(".investment-toggle")) {{
+  checkbox.addEventListener("change", async () => {{
+    const row = checkbox.closest(".investment-row");
+    const status = row.querySelector(".investment-status");
+    const requestedValue = checkbox.checked;
+    checkbox.disabled = true;
+    status.textContent = "Saving...";
+    status.classList.remove("error");
+    try {{
+      const response = await fetch("/api/stock-investments", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{
+          symbol: checkbox.dataset.symbol,
+          invested: requestedValue
+        }})
+      }});
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || "Investment status could not be saved.");
+      checkbox.checked = result.invested;
+      if (!result.invested) {{
+        row.remove();
+        const remaining = document.querySelectorAll(".investment-row").length;
+        document.getElementById("invested-count").textContent = remaining;
+        if (remaining === 0) {{
+          document.getElementById("investment-table-wrap").hidden = true;
+          document.getElementById("investment-empty").hidden = false;
+        }}
+      }} else {{
+        status.textContent = "Investment remains active.";
+      }}
+    }} catch (error) {{
+      checkbox.checked = !requestedValue;
+      status.textContent = `Save failed: ${{error.message}}`;
+      status.classList.add("error");
+    }} finally {{
+      checkbox.disabled = false;
+    }}
+  }});
+}}
+</script></body></html>"""
+    )
+
+
 @app.get("/weekly-sector-rankings", response_class=HTMLResponse)
 def weekly_sector_rankings() -> HTMLResponse:
     """Show every sector ranked for each populated week in the latest months."""
@@ -1161,8 +1671,8 @@ html {{ scroll-behavior:smooth; }}
 body {{ margin:0; background:var(--paper); color:var(--ink);
   font:15px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }}
 a {{ color:inherit; }}
-.weekly-shell {{ width:100%; max-width:1700px; margin:auto;
-  padding:30px clamp(18px,2.4vw,40px) 60px; }}
+.weekly-shell {{ width:100%; max-width:1920px; margin:auto;
+  padding:30px clamp(16px,2vw,34px) 60px; }}
 .weekly-topbar {{ display:flex; justify-content:space-between; align-items:center;
   gap:16px; }}
 .weekly-brand {{ display:flex; align-items:center; gap:11px; font-size:13px;
@@ -1187,8 +1697,8 @@ h1 {{ margin:6px 0 8px; font-size:clamp(27px,4vw,38px); line-height:1.15;
 .weekly-month {{ margin-top:24px; scroll-margin-top:16px; }}
 .weekly-month-heading {{ display:flex; align-items:baseline; justify-content:space-between;
   gap:12px; margin-bottom:11px; }}
-.weekly-month-heading h2 {{ margin:0; font-size:22px; letter-spacing:-.5px; }}
-.weekly-month-heading span {{ color:var(--muted); font-size:12px; }}
+.weekly-month-heading h2 {{ margin:0; font-size:25px; letter-spacing:-.5px; }}
+.weekly-month-heading span {{ color:var(--muted); font-size:13px; }}
 .all-weekly-rankings {{ margin-top:34px; scroll-margin-top:16px; }}
 .weekly-all-sectors-heading h2 {{ margin:0; color:#293750; font-size:23px; }}
 .weekly-all-sectors-heading p {{ margin:3px 0 0; color:var(--muted); font-size:12px; }}
@@ -1239,45 +1749,45 @@ h1 {{ margin:6px 0 8px; font-size:clamp(27px,4vw,38px); line-height:1.15;
   border-radius:15px; background:white; box-shadow:0 5px 16px #25334b08; }}
 .top-five-chart-heading {{ display:flex; justify-content:space-between; align-items:flex-end;
   gap:16px; margin-bottom:13px; }}
-.top-five-chart-heading h3,.weekly-all-sectors-heading h3 {{
-  margin:0; color:#293750; font-size:16px; }}
-.top-five-chart-heading p {{ margin:3px 0 0; color:var(--muted); font-size:11px; }}
-.top-five-scale {{ flex:none; color:var(--muted); font-size:10px; }}
-.top-five-weeks {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(245px,1fr));
-  gap:11px; }}
-.top-five-week {{ min-width:0; padding:14px; border:1px solid #e9edf4;
+.top-five-chart-heading h3 {{ margin:0; color:#293750; font-size:18px; }}
+.weekly-all-sectors-heading h3 {{ margin:0; color:#293750; font-size:16px; }}
+.top-five-chart-heading p {{ margin:4px 0 0; color:var(--muted); font-size:13px; }}
+.top-five-scale {{ flex:none; color:var(--muted); font-size:12px; }}
+.top-five-weeks {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr));
+  gap:14px; }}
+.top-five-week {{ min-width:0; padding:17px; border:1px solid #e9edf4;
   border-radius:11px; background:#fbfcff; }}
 .top-five-week-heading {{ display:flex; justify-content:space-between; align-items:baseline;
-  gap:8px; padding-bottom:8px; border-bottom:1px solid #e9edf4; }}
-.top-five-week-heading h4 {{ margin:0; color:#38465e; font-size:12px; }}
-.top-five-week-heading span {{ color:var(--muted); font-size:10px; }}
-.top-five-list {{ display:grid; gap:11px; margin:10px 0 0; padding:0; list-style:none; }}
-.top-five-entry {{ display:grid; grid-template-columns:25px minmax(0,1fr) 38px;
-  align-items:center; gap:8px; }}
-.top-five-rank {{ display:grid; width:24px; height:24px; place-items:center;
+  gap:8px; padding-bottom:10px; border-bottom:1px solid #e9edf4; }}
+.top-five-week-heading h4 {{ margin:0; color:#38465e; font-size:15px; }}
+.top-five-week-heading span {{ color:var(--muted); font-size:12px; }}
+.top-five-list {{ display:grid; gap:14px; margin:13px 0 0; padding:0; list-style:none; }}
+.top-five-entry {{ display:grid; grid-template-columns:28px minmax(0,1fr) 45px;
+  align-items:center; gap:10px; }}
+.top-five-rank {{ display:grid; width:27px; height:27px; place-items:center;
   border-radius:7px; color:#6558c9; background:#eeecff;
-  font:750 10px ui-monospace,SFMono-Regular,Menlo,monospace; }}
+  font:750 11px ui-monospace,SFMono-Regular,Menlo,monospace; }}
 .top-five-entry:first-child .top-five-rank {{ color:#32734a; background:#e7f5eb; }}
 .top-five-sector {{ min-width:0; }}
 .top-five-sector-heading {{ display:flex; align-items:center; justify-content:space-between;
-  gap:5px; margin-bottom:4px; }}
-.top-five-sector-heading a {{ overflow:hidden; color:#38465e; font-size:10px;
+  gap:7px; margin-bottom:5px; }}
+.top-five-sector-heading a {{ overflow:hidden; color:#38465e; font-size:13px;
   font-weight:700; text-decoration:none; text-overflow:ellipsis; white-space:nowrap; }}
 .top-five-sector-heading a:hover {{ color:var(--accent); text-decoration:underline; }}
-.rank-movement {{ flex:none; color:#778198; font-size:8px; font-weight:800; }}
+.rank-movement {{ flex:none; color:#778198; font-size:10px; font-weight:800; }}
 .rank-movement.up {{ color:#25824a; }}
 .rank-movement.down {{ color:#bd6b32; }}
 .rank-movement.new {{ color:#6558c9; }}
 .rank-movement.start {{ color:#8a93a6; }}
-.top-five-bar {{ height:5px; overflow:hidden; border-radius:99px; background:#e9edf5; }}
+.top-five-bar {{ height:6px; overflow:hidden; border-radius:99px; background:#e9edf5; }}
 .top-five-bar span {{ display:block; height:100%; min-width:3px; border-radius:99px;
   background:linear-gradient(90deg,#7468f0,#a79eff); }}
-.top-five-market-caps {{ display:flex; flex-wrap:wrap; gap:4px; margin-top:5px; }}
-.top-five-market-caps .market-cap-badge {{ gap:4px; padding:3px 6px; font-size:8px; }}
-.top-five-market-caps .market-cap-badge strong {{ font-size:9px; }}
+.top-five-market-caps {{ display:flex; flex-wrap:wrap; gap:5px; margin-top:6px; }}
+.top-five-market-caps .market-cap-badge {{ gap:5px; padding:4px 7px; font-size:9px; }}
+.top-five-market-caps .market-cap-badge strong {{ font-size:10px; }}
 .top-five-entry:first-child .top-five-bar span {{
   background:linear-gradient(90deg,#3c9660,#8bcf9f); }}
-.top-five-count {{ color:#38465e; font-size:10px; font-weight:800; text-align:right; }}
+.top-five-count {{ color:#38465e; font-size:12px; font-weight:800; text-align:right; }}
 .weekly-all-sectors-heading {{ display:flex; justify-content:space-between;
   align-items:baseline; gap:12px; margin:0 0 10px; }}
 .weekly-all-sectors-heading span {{ color:var(--muted); font-size:11px; }}
