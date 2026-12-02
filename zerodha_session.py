@@ -17,6 +17,7 @@ from kiteconnect import KiteConnect
 PROJECT_ROOT = Path(__file__).parent
 SECRET_FILE = PROJECT_ROOT / "zerodha_secrets.json"
 DATABASE_FILE = PROJECT_ROOT / "db_operations" / "stocks_data.db"
+STATIC_IP_CREDENTIALS_FILE = PROJECT_ROOT / "static_ip" / "my_ips.csv"
 router = APIRouter()
 
 
@@ -37,13 +38,16 @@ def load_secrets() -> tuple[str, str]:
     return api_key, api_secret
 
 
-def get_static_ip_proxies() -> dict[str, str]:
-    """Return Zerodha's static-IP proxy settings without changing process env."""
-    credentials_file = Path(__file__).resolve().parent / "static_ip" / "my_ips.csv"
-    with credentials_file.open(newline="", encoding="utf-8-sig") as csv_file:
+def get_static_ip_proxies() -> dict[str, str] | None:
+    """Return Zerodha proxy settings when enabled, or None for a direct connection."""
+    with STATIC_IP_CREDENTIALS_FILE.open(
+        newline="", encoding="utf-8-sig"
+    ) as csv_file:
         reader = csv.DictReader(csv_file, skipinitialspace=True)
         if reader.fieldnames is None:
-            raise ValueError(f"Static IP credentials file is empty: {credentials_file}")
+            raise ValueError(
+                f"Static IP credentials file is empty: {STATIC_IP_CREDENTIALS_FILE}"
+            )
 
         required_columns = {
             "brokername",
@@ -57,7 +61,7 @@ def get_static_ip_proxies() -> dict[str, str]:
         missing_columns = required_columns - columns
         if missing_columns:
             raise ValueError(
-                f"Static IP credentials file is missing columns: "
+                "Static IP credentials file is missing columns: "
                 f"{', '.join(sorted(missing_columns))}"
             )
 
@@ -69,28 +73,34 @@ def get_static_ip_proxies() -> dict[str, str]:
             }
             for row in reader
         ]
-        active_credentials = [
-            row
-            for row in rows
-            if row.get("brokername", "").lower() == "zerodha"
-            and row.get("status", "").lower() == "active"
-        ]
 
-    if len(active_credentials) != 1:
+    zerodha_rows = [
+        row for row in rows if row.get("brokername", "").lower() == "zerodha"
+    ]
+    if len(zerodha_rows) != 1:
         raise ValueError(
-            "Expected exactly one active zerodha row in "
-            f"{credentials_file}, found {len(active_credentials)}"
+            "Expected exactly one zerodha row in "
+            f"{STATIC_IP_CREDENTIALS_FILE}, found {len(zerodha_rows)}"
         )
 
-    credentials = active_credentials[0]
+    credentials = zerodha_rows[0]
+    status = credentials.get("status", "").lower()
+    if status == "inactive":
+        return None
+    if status != "active":
+        raise ValueError(
+            "The Zerodha status in "
+            f"{STATIC_IP_CREDENTIALS_FILE} must be active or inactive."
+        )
+
     username = credentials.get("userid", "")
     password = credentials.get("password", "")
     hostname = credentials.get("hostname", "")
     port = credentials.get("portno", "")
     if not username or not password or not hostname or not port:
         raise ValueError(
-            f"The active zerodha row in {credentials_file} has an empty "
-            "userid, password, hostname, or portno"
+            f"The active zerodha row in {STATIC_IP_CREDENTIALS_FILE} has an "
+            "empty userid, password, hostname, or portno"
         )
 
     proxy_url = (
@@ -165,6 +175,7 @@ def callback(request: Request) -> Response:
     try:
         api_key, api_secret = load_secrets()
         kite = KiteConnect(api_key=api_key, proxies=get_static_ip_proxies())
+        kite.reqsession.trust_env = False
         session_data = kite.generate_session(request_token, api_secret=api_secret)
         save_access_token(session_data["access_token"])
     except Exception as error:

@@ -10,7 +10,12 @@ from unittest.mock import Mock, patch
 
 from fastapi import HTTPException
 from openpyxl import Workbook, load_workbook
-from zerodha_session import router as zerodha_session_router
+from zerodha_session import (
+    callback as zerodha_callback,
+    get_static_ip_proxies,
+    router as zerodha_session_router,
+)
+from zerodha_sell import get_kite_client
 
 from sector_status import (
     _render_month,
@@ -774,6 +779,37 @@ class StockNotePersistenceTests(unittest.TestCase):
 
 
 class ZerodhaPortfolioTests(unittest.TestCase):
+    def _proxy_for_status(self, status: str) -> dict[str, str] | None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            credentials_file = Path(temp_dir) / "my_ips.csv"
+            with credentials_file.open("w", newline="", encoding="utf-8") as csv_file:
+                writer = csv.DictWriter(
+                    csv_file,
+                    fieldnames=[
+                        "brokername",
+                        "userid",
+                        "password",
+                        "hostname",
+                        "portno",
+                        "status",
+                    ],
+                )
+                writer.writeheader()
+                writer.writerow(
+                    {
+                        "brokername": "zerodha",
+                        "userid": "proxy-user",
+                        "password": "proxy-password",
+                        "hostname": "proxy.example",
+                        "portno": "8080",
+                        "status": status,
+                    }
+                )
+            with patch(
+                "zerodha_session.STATIC_IP_CREDENTIALS_FILE", credentials_file
+            ):
+                return get_static_ip_proxies()
+
     def test_dashboard_app_serves_portfolio_and_kite_login_routes(self) -> None:
         app_paths = {
             route.path for route in app.router.routes if hasattr(route, "path")
@@ -783,6 +819,93 @@ class ZerodhaPortfolioTests(unittest.TestCase):
         self.assertIn("/zerodha-portfolio", app_paths)
         self.assertIn("/login", session_paths)
         self.assertIn("/callback", session_paths)
+
+    def test_static_ip_status_selects_proxy_or_direct_connection(self) -> None:
+        self.assertIsNone(self._proxy_for_status("inactive"))
+        self.assertEqual(
+            self._proxy_for_status("active"),
+            {
+                "http": "http://proxy-user:proxy-password@proxy.example:8080",
+                "https": "http://proxy-user:proxy-password@proxy.example:8080",
+            },
+        )
+
+    def test_callback_exchanges_request_token_using_inactive_mode(self) -> None:
+        kite = Mock()
+        kite.generate_session.return_value = {"access_token": "access-token"}
+
+        with (
+            patch("zerodha_session.load_secrets", return_value=("api-key", "secret")),
+            patch("zerodha_session.get_static_ip_proxies", return_value=None),
+            patch("zerodha_session.KiteConnect", return_value=kite) as kite_connect,
+            patch("zerodha_session.save_access_token") as save_access_token,
+        ):
+            response = zerodha_callback(
+                Mock(query_params={"request_token": "request-token"})
+            )
+
+        kite_connect.assert_called_once_with(api_key="api-key", proxies=None)
+        self.assertFalse(kite.reqsession.trust_env)
+        kite.generate_session.assert_called_once_with(
+            "request-token", api_secret="secret"
+        )
+        save_access_token.assert_called_once_with("access-token")
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.headers["location"], "/")
+
+    def test_callback_exchanges_request_token_using_active_proxy(self) -> None:
+        kite = Mock()
+        kite.generate_session.return_value = {"access_token": "access-token"}
+        proxies = {"http": "http://proxy.example", "https": "http://proxy.example"}
+
+        with (
+            patch("zerodha_session.load_secrets", return_value=("api-key", "secret")),
+            patch(
+                "zerodha_session.get_static_ip_proxies", return_value=proxies
+            ),
+            patch("zerodha_session.KiteConnect", return_value=kite) as kite_connect,
+            patch("zerodha_session.save_access_token"),
+        ):
+            response = zerodha_callback(
+                Mock(query_params={"request_token": "request-token"})
+            )
+
+        kite_connect.assert_called_once_with(api_key="api-key", proxies=proxies)
+        self.assertFalse(kite.reqsession.trust_env)
+        self.assertEqual(response.status_code, 303)
+
+    def test_kite_client_uses_inactive_connection_mode(self) -> None:
+        kite = Mock()
+
+        with (
+            patch("zerodha_sell.load_secrets", return_value=("api-key", "secret")),
+            patch("zerodha_sell.get_todays_access_token", return_value="access-token"),
+            patch("zerodha_sell.get_static_ip_proxies", return_value=None),
+            patch("zerodha_sell.KiteConnect", return_value=kite) as kite_connect,
+        ):
+            client = get_kite_client()
+
+        kite_connect.assert_called_once_with(api_key="api-key", proxies=None)
+        self.assertFalse(kite.reqsession.trust_env)
+        kite.set_access_token.assert_called_once_with("access-token")
+        self.assertIs(client, kite)
+
+    def test_kite_client_uses_active_proxy(self) -> None:
+        kite = Mock()
+        proxies = {"http": "http://proxy.example", "https": "http://proxy.example"}
+
+        with (
+            patch("zerodha_sell.load_secrets", return_value=("api-key", "secret")),
+            patch("zerodha_sell.get_todays_access_token", return_value="access-token"),
+            patch("zerodha_sell.get_static_ip_proxies", return_value=proxies),
+            patch("zerodha_sell.KiteConnect", return_value=kite) as kite_connect,
+        ):
+            client = get_kite_client()
+
+        kite_connect.assert_called_once_with(api_key="api-key", proxies=proxies)
+        self.assertFalse(kite.reqsession.trust_env)
+        kite.set_access_token.assert_called_once_with("access-token")
+        self.assertIs(client, kite)
 
     def test_portfolio_displays_holdings_from_kite_in_the_sector_app(self) -> None:
         kite = Mock()

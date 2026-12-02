@@ -7,6 +7,14 @@ The Zerodha holdings page is served by the sector dashboard at
 In the Kite developer console, set the redirect URL to
 `http://127.0.0.1:8001/callback`. Keep the API credentials in
 `zerodha_secrets.json` beside the application.
+The `api_key` in this file must be the API key for that same Kite app; the
+`secret_key` is used later, after Kite redirects back to `/callback`. If Kite
+returns `Invalid api_key` on its login page, update `api_key` from the
+developer console—the secret cannot correct an invalid API key. When rotating
+the app secret, also replace `secret_key` in this local file.
+The `status` column for the Zerodha row in `static_ip/my_ips.csv` controls API
+connections: `active` uses that row's proxy settings, while `inactive` sends
+requests directly from the machine running the dashboard.
 
 Start the sector dashboard with `sector_status.py` as described below. The
 **Zerodha Portfolio** link uses the existing Kite access token stored in

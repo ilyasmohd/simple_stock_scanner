@@ -23,7 +23,7 @@ NSE_TIMEZONE = ZoneInfo("Asia/Kolkata")
 
 
 def get_kite_client() -> KiteConnect:
-    """Create an authenticated Kite client with its own static-IP proxy."""
+    """Create an authenticated Kite client using the configured connection mode."""
     api_key, _ = load_secrets()
     access_token = get_todays_access_token()
     if not access_token:
@@ -33,6 +33,7 @@ def get_kite_client() -> KiteConnect:
         )
 
     kite_client = KiteConnect(api_key=api_key, proxies=get_static_ip_proxies())
+    kite_client.reqsession.trust_env = False
     kite_client.set_access_token(access_token)
     return kite_client
 
