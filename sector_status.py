@@ -52,6 +52,7 @@ MARKET_CAP_LABELS = {
     "midcap": "Mid Cap",
     "smallcap": "Small Cap",
 }
+MARKET_CAP_SORT_ORDER = {"large cap": 0, "mid cap": 1, "small cap": 2}
 
 app = FastAPI(title="Sector Status Dashboard")
 app.include_router(zerodha_session_router)
@@ -1868,14 +1869,24 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
         if not week["symbols"]:
             continue
         stock_rows = []
-        ordered_symbols = sorted(
-            week["symbols"],
-            key=lambda symbol: (
+
+        def stock_sort_key(symbol: str) -> tuple[int, bool, str, int, str]:
+            details = stock_details_lookup.get(symbol, {})
+            industry = str(details.get("industry") or "").strip()
+            market_cap = str(week["market_caps"].get(symbol) or "").strip().casefold()
+            return (
                 0 if symbol in invested_symbols else (
                     2 if symbol in ignored_symbols else 1
                 ),
+                not bool(industry),
+                industry.casefold(),
+                MARKET_CAP_SORT_ORDER.get(market_cap, 3),
                 symbol,
-            ),
+            )
+
+        ordered_symbols = sorted(
+            week["symbols"],
+            key=stock_sort_key,
         )
         for symbol in ordered_symbols:
             escaped_symbol = html.escape(symbol, quote=True)

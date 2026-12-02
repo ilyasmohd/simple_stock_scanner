@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -783,6 +784,99 @@ class StockNotePersistenceTests(unittest.TestCase):
         self.assertFalse(restored["ignored"])
         self.assertEqual(load_stock_ignores(self.workbook_path), set())
         self.assertEqual(load_stock_investments(self.workbook_path), set())
+
+
+class SectorDetailOrderingTests(unittest.TestCase):
+    def test_orders_by_investment_status_then_industry_and_market_cap(self) -> None:
+        symbols = [
+            "REG_A_SMALL",
+            "IGN_B_MID",
+            "INV_B_MID",
+            "REG_A_LARGE",
+            "INV_A_SMALL",
+            "IGN_A_SMALL",
+            "REG_B_LARGE",
+            "INV_A_LARGE",
+            "REG_A_MID",
+            "IGN_A_LARGE",
+        ]
+        market_caps = {
+            "REG_A_SMALL": "Small Cap",
+            "IGN_B_MID": "Mid Cap",
+            "INV_B_MID": "Mid Cap",
+            "REG_A_LARGE": "Large Cap",
+            "INV_A_SMALL": "Small Cap",
+            "IGN_A_SMALL": "Small Cap",
+            "REG_B_LARGE": "Large Cap",
+            "INV_A_LARGE": "Large Cap",
+            "REG_A_MID": "Mid Cap",
+            "IGN_A_LARGE": "Large Cap",
+        }
+        details = {
+            symbol: {
+                "industry": "Industry B" if "_B_" in symbol else "Industry A",
+                "name": symbol,
+            }
+            for symbol in symbols
+        }
+        summary = {
+            "months": [
+                {
+                    "key": "2026-12",
+                    "label": "December 2026",
+                    "sectors": [
+                        {
+                            "name": "FMCG",
+                            "symbols": symbols,
+                            "weekly_stocks": [
+                                {
+                                    "label": "Week 1",
+                                    "date_range": "Dec 1-7",
+                                    "stock_count": len(symbols),
+                                    "symbols": symbols,
+                                    "market_caps": market_caps,
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+        invested = {
+            "INV_A_LARGE",
+            "INV_A_SMALL",
+            "INV_B_MID",
+        }
+        ignored = {"IGN_A_LARGE", "IGN_A_SMALL", "IGN_B_MID"}
+
+        with (
+            patch("sector_status.build_sector_summary", return_value=summary),
+            patch("sector_status.load_stock_details_lookup", return_value=details),
+            patch("sector_status.load_stock_notes", return_value={}),
+            patch("sector_status.load_stock_ignores", return_value=ignored),
+            patch("sector_status.load_stock_investments", return_value=invested),
+        ):
+            response = sector_detail("2026-12", "FMCG")
+
+        row_order = re.findall(
+            r"<tr class='stock-row[^']*' data-symbol='([^']+)'",
+            response.body.decode(),
+        )
+        self.assertEqual(
+            row_order,
+            [
+                "INV_A_LARGE",
+                "INV_A_SMALL",
+                "INV_B_MID",
+                "REG_A_LARGE",
+                "REG_A_MID",
+                "REG_A_SMALL",
+                "REG_B_LARGE",
+                "IGN_A_LARGE",
+                "IGN_A_SMALL",
+                "IGN_B_MID",
+            ],
+        )
 
 
 class ZerodhaPortfolioTests(unittest.TestCase):
