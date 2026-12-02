@@ -10,12 +10,14 @@ from unittest.mock import Mock, patch
 
 from fastapi import HTTPException
 from openpyxl import Workbook, load_workbook
+from portfolio import _holding_row, _sell_result
 from zerodha_session import (
     callback as zerodha_callback,
     get_static_ip_proxies,
     router as zerodha_session_router,
 )
 from zerodha_sell import get_kite_client
+from symbol_copy import render_copy_button
 
 from sector_status import (
     _render_month,
@@ -178,6 +180,7 @@ class BuildSectorSummaryTests(unittest.TestCase):
             "<span class='ticker-market-cap'>Large Cap</span></a>",
             september_card,
         )
+        self.assertIn("data-copy-symbol='AAA'", september_card)
         self.assertIn(
             "href='https://www.tradingview.com/chart/?symbol=NSE%3ABBB'",
             september_card,
@@ -328,9 +331,12 @@ class BuildSectorSummaryTests(unittest.TestCase):
             ">Review earnings before entry.</textarea>", november_html
         )
         self.assertIn(
-            "<td class='symbol-code'><a href='https://www.tradingview.com/"
+            "<td class='symbol-code'><span class='copy-symbol-control'>"
+            "<a href='https://www.tradingview.com/"
             "chart/?symbol=NSE%3AFFF' target='_blank' rel='noopener noreferrer' "
-            "aria-label='Open FFF chart on TradingView'>FFF</a></td>",
+            "aria-label='Open FFF chart on TradingView'>FFF</a>"
+            "<button class='copy-symbol-button' type='button' "
+            "data-copy-symbol='FFF' title='Copy FFF' aria-label='Copy FFF'>",
             november_html,
         )
         self.assertNotIn("AAA", november_html)
@@ -596,6 +602,7 @@ class InvestedStocksPageTests(unittest.TestCase):
         page_html = page.body.decode()
         self.assertIn("<title>Invested Stocks | Stock Scanner</title>", page_html)
         self.assertIn("href='https://www.tradingview.com/chart/?symbol=NSE%3AAAA'", page_html)
+        self.assertIn("data-copy-symbol='AAA'", page_html)
         self.assertIn("<td class='investment-sector'>Healthcare</td>", page_html)
         self.assertIn(
             "<span class='market-cap-pill large-cap'>Large Cap</span>", page_html
@@ -944,6 +951,7 @@ class ZerodhaPortfolioTests(unittest.TestCase):
         self.assertIn("₹37.50", page)
         self.assertIn("Not provided", page)
         self.assertNotIn("2026-11-28", page)
+        self.assertIn("data-copy-symbol='AAA'", page)
 
     def test_portfolio_redirects_to_login_when_no_daily_token_exists(self) -> None:
         with (
@@ -955,6 +963,27 @@ class ZerodhaPortfolioTests(unittest.TestCase):
         self.assertEqual(response.status_code, 303)
         self.assertEqual(response.headers["location"], "/login")
         get_kite_client.assert_not_called()
+
+
+class CopySymbolTests(unittest.TestCase):
+    def test_copy_button_escapes_symbol_for_html_attributes(self) -> None:
+        button = render_copy_button("A'&<")
+
+        self.assertIn("data-copy-symbol='A&#x27;&amp;&lt;'", button)
+        self.assertIn("aria-label='Copy A&#x27;&amp;&lt;'", button)
+
+    def test_standalone_portfolio_holding_shows_copy_button(self) -> None:
+        row_html = _holding_row({"tradingsymbol": "AAA"})
+
+        self.assertIn("class='copy-symbol-button'", row_html)
+        self.assertIn("data-copy-symbol='AAA'", row_html)
+
+    def test_sell_result_shows_copy_button_for_symbol(self) -> None:
+        page = _sell_result("Sell completed.", 200, "AAA").body.decode()
+
+        self.assertIn("data-copy-symbol='AAA'", page)
+        self.assertIn("class='copy-symbol-status' aria-live='polite'", page)
+        self.assertIn("navigator.clipboard.writeText(symbol)", page)
 
 
 if __name__ == "__main__":

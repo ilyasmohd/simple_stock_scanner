@@ -19,6 +19,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from kiteconnect.exceptions import KiteException, TokenException
 from openpyxl import load_workbook
 from pydantic import BaseModel
+from symbol_copy import SYMBOL_COPY_CSS, SYMBOL_COPY_SCRIPT, render_copy_button
 from zerodha_sell import get_kite_client
 from zerodha_session import get_todays_access_token, router as zerodha_session_router
 
@@ -85,11 +86,12 @@ def _render_tradingview_link(
     class_attribute = f" class='{css_class}'" if css_class else ""
     tradingview_symbol = quote(f"NSE:{symbol}", safe="")
     return (
+        "<span class='copy-symbol-control'>"
         f"<a{class_attribute} "
         f"href='https://www.tradingview.com/chart/?symbol={tradingview_symbol}' "
         "target='_blank' rel='noopener noreferrer' "
         f"aria-label='Open {escaped_symbol} chart on TradingView'>"
-        f"{rendered_symbol}</a>"
+        f"{rendered_symbol}</a>{render_copy_button(symbol)}</span>"
     )
 
 
@@ -1073,6 +1075,7 @@ h1 {{ margin:7px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.13;
   .ranking {{ display:block; }} .month-card {{ padding:18px 16px; }}
   .topbar {{ align-items:flex-start; }} .actions {{ justify-content:flex-end; gap:7px; }}
   .refresh, .weekly-button {{ padding:8px 10px; font-size:10px; }} }}
+{SYMBOL_COPY_CSS}
 </style></head>
 <body><main class="shell">
 <header class="topbar"><div class="brand"><span class="brand-mark">S</span>
@@ -1098,7 +1101,7 @@ Weekly Sector Rankings</a><a class="refresh" href="/">Refresh data</a></div></he
 <section class="months" aria-label="Monthly sector rankings">{month_cards}</section>
 <footer class="footer">Counts are distinct symbols per sector within each month. Sector share is the proportion of all sector stock counts that month. Missing sector classifications are excluded and noted on each month.
 &nbsp;·&nbsp; <a href="/api/sector-summary">View dashboard data (JSON)</a></footer>
-</main></body></html>"""
+</main>{SYMBOL_COPY_SCRIPT}</body></html>"""
     )
 
 
@@ -1313,6 +1316,7 @@ tbody tr:hover {{ background:#fbfcff; }}
   .count {{ width:100%; text-align:left; }}
   .metrics {{ grid-template-columns:1fr; gap:8px; }}
 }}
+{SYMBOL_COPY_CSS}
 </style></head>
 <body><main class="shell">
 <header class="topbar"><div class="brand"><span class="brand-mark">S</span>
@@ -1337,7 +1341,7 @@ average price multiplied by active quantity.</p>
 </tr></thead><tbody>{''.join(rows)}</tbody></table></div>
 <footer class="footer">Holdings and P&amp;L are returned by Zerodha Kite. Names, sectors and industries
 are matched from the local stock master and latest scan data.</footer>
-</main></body></html>"""
+</main>{SYMBOL_COPY_SCRIPT}</body></html>"""
     )
 
 
@@ -1546,6 +1550,7 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
   .invest-total {{ width:100%; text-align:left; }}
   .investment-table th,.investment-table td {{ padding:10px; }}
 }}
+{SYMBOL_COPY_CSS}
 </style></head>
 <body><main class="invest-shell">
 <header class="invest-topbar"><div class="invest-brand"><span class="brand-mark">S</span>
@@ -1635,7 +1640,7 @@ for (const checkbox of document.querySelectorAll(".investment-toggle")) {{
     }}
   }});
 }}
-</script></body></html>"""
+</script>{SYMBOL_COPY_SCRIPT}</body></html>"""
     )
 
 
@@ -2095,6 +2100,7 @@ h1 {{ margin:6px 0 4px; font-size:clamp(28px,5vw,42px); line-height:1.15;
   .week-card {{ padding:13px 10px; }} .week-stock-table th,
   .week-stock-table td {{ padding:5px 8px; font-size:11px; }}
   .week-stock-table .symbol-code {{ font-size:15px; }} }}
+{SYMBOL_COPY_CSS}
 </style></head>
 <body><main class="detail-shell">
 <a class="detail-back" href="/">← Back to sector dashboard</a>
@@ -2233,7 +2239,7 @@ for (const checkbox of document.querySelectorAll(".stock-invest-input")) {{
     );
   }});
 }}
-</script></body></html>"""
+</script>{SYMBOL_COPY_SCRIPT}</body></html>"""
     )
 
 

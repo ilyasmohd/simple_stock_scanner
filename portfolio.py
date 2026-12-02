@@ -16,6 +16,7 @@ import uvicorn
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
+from symbol_copy import SYMBOL_COPY_CSS, SYMBOL_COPY_SCRIPT, render_copy_button
 from automated_selection import (
     DEFAULT_YEARS,
     SIDEWAYS_CONFIG,
@@ -65,13 +66,24 @@ def home() -> Response:
     return render_holdings(regular_holdings, smallcase_holdings)
 
 
-def _sell_result(message: str, status_code: int) -> HTMLResponse:
+def _sell_result(
+    message: str, status_code: int, symbol: str | None = None
+) -> HTMLResponse:
     """Render an escaped sell-order result with a link back to holdings."""
+    symbol_html = ""
+    if symbol:
+        escaped_symbol = html.escape(symbol, quote=True)
+        symbol_html = (
+            "<p class='result-symbol'><span class='copy-symbol-control'>"
+            f"{escaped_symbol}{render_copy_button(symbol)}</span></p>"
+        )
     return HTMLResponse(
         "<!doctype html><html><head><meta charset='utf-8'>"
-        "<title>Sell order</title></head><body>"
-        f"<p>{html.escape(message, quote=True)}</p>"
-        "<p><a href='/'>Return to portfolio</a></p></body></html>",
+        "<title>Sell order</title>"
+        f"<style>{SYMBOL_COPY_CSS}</style></head><body>"
+        f"{symbol_html}<p>{html.escape(message, quote=True)}</p>"
+        "<p><a href='/'>Return to portfolio</a></p>"
+        f"{SYMBOL_COPY_SCRIPT}</body></html>",
         status_code=status_code,
     )
 
@@ -95,7 +107,9 @@ def sell_holding(symbol: str) -> HTMLResponse:
         )
         if holding is None:
             return _sell_result(
-                f"{requested_symbol} is not present in current Kite holdings.", 404
+                "is not present in current Kite holdings.",
+                404,
+                requested_symbol,
             )
 
         try:
@@ -108,7 +122,9 @@ def sell_holding(symbol: str) -> HTMLResponse:
             or quantity_value != quantity_value.to_integral_value()
         ):
             return _sell_result(
-                f"{requested_symbol} has no valid whole-share quantity to sell.", 400
+                "has no valid whole-share quantity to sell.",
+                400,
+                requested_symbol,
             )
 
         quantity = int(quantity_value)
@@ -118,12 +134,13 @@ def sell_holding(symbol: str) -> HTMLResponse:
             kite_client=kite,
         )
     except Exception as error:
-        return _sell_result(f"Sell order failed: {error}", 502)
+        return _sell_result(f"Sell order failed: {error}", 502, requested_symbol)
 
     return _sell_result(
-        f"Sell order placed for all {quantity} {requested_symbol} shares at "
+        f"Sell order placed for all {quantity} shares at "
         f"limit {limit_price:.2f}. Order ID: {order_id}",
         200,
+        requested_symbol,
     )
 
 
@@ -238,8 +255,18 @@ def _holding_row(holding: dict[str, Any], allow_sell: bool = False) -> str:
     for index, value in enumerate(values):
         signal_class = VOLUME_SIGNAL_CLASSES.get(str(value)) if index == 8 else None
         class_attribute = f' class="{signal_class}"' if signal_class else ""
+        rendered_value = html.escape(str(value), quote=True)
+        if index == 0:
+            symbol = str(value or "").strip()
+            copy_button = render_copy_button(symbol)
+            class_attribute = ' class="symbol-cell"'
+            if copy_button:
+                rendered_value = (
+                    "<span class='copy-symbol-control'>"
+                    f"{rendered_value}{copy_button}</span>"
+                )
         cells.append(
-            f"<td{class_attribute}>{html.escape(str(value), quote=True)}</td>"
+            f"<td{class_attribute}>{rendered_value}</td>"
         )
     if allow_sell:
         symbol = str(holding.get("tradingsymbol", "")).strip()
@@ -341,6 +368,7 @@ tr.qualifies td {{ background: #eff8f1; }}
 tr.flagged td:nth-child(10) {{ font-weight: 700; }}
 .empty {{ text-align: center !important; padding: 28px; color: #52616b; }}
 @media (max-width: 900px) {{ main {{ padding: 18px 12px; }} header {{ align-items: flex-start; }} h1 {{ font-size: 20px; }} .summary {{ flex-wrap: wrap; gap: 8px 16px; }} th, td {{ padding: 6px 3px; font-size: 11px; }} }}
+{SYMBOL_COPY_CSS}
 </style></head><body>
 <main>
 <header><h1>Portfolio Dashboard</h1><a class="refresh" href="/">Refresh analysis</a></header>
@@ -350,7 +378,7 @@ tr.flagged td:nth-child(10) {{ font-weight: 700; }}
 {smallcase_grid}
 {regular_grid}
 </main>
-</body></html>"""
+{SYMBOL_COPY_SCRIPT}</body></html>"""
     )
 
 if __name__ == "__main__":
