@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import html
 import math
 import os
 import tempfile
 import threading
+import uuid
 import webbrowser
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -15,10 +19,17 @@ from urllib.parse import quote
 import pandas as pd
 import uvicorn
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+)
 from kiteconnect.exceptions import KiteException, TokenException
 from openpyxl import load_workbook
-from pydantic import BaseModel
+from openpyxl.styles import Font, PatternFill
+from pydantic import BaseModel, Field
 from symbol_copy import SYMBOL_COPY_CSS, SYMBOL_COPY_SCRIPT, render_copy_button
 from zerodha_sell import get_kite_client
 from zerodha_session import get_todays_access_token, router as zerodha_session_router
@@ -38,21 +49,175 @@ MASTERDATA_PATH = (
     / "masterdata_excels"
     / "ticker-master-data.xlsx"
 )
+TRADEBOOK_IMAGES_PATH = Path(__file__).resolve().parent / "tradebook_images"
 REQUIRED_COLUMNS = {"Date", "Symbol", "Sector"}
 NOTES_SHEET_NAME = "Stock Notes"
 IGNORED_SHEET_NAME = "Ignored Stocks"
 INVESTED_SHEET_NAME = "Invested Stocks"
+TRADEBOOK_SHEET_NAME = "Tradebook"
+TRADEBOOK_EXITS_SHEET_NAME = "Tradebook Exits"
+TRADEBOOK_BASE_HEADERS = [
+    "Trade ID",
+    "Symbol",
+    "Buy Price",
+    "Sector",
+    "Industry",
+    "Stop Loss",
+    "R:R (reward multiple)",
+    "Investment Amount",
+    "Buy Date",
+    "Screenshot",
+    "Created At",
+]
+TRADEBOOK_TARGET_HEADERS = [*TRADEBOOK_BASE_HEADERS, "Target Price"]
+TRADEBOOK_EXIT_HEADERS = [
+    "Actual Buy Price",
+    "Quantity",
+    "Exit Price",
+    "Exit Date",
+    "Realized P&L",
+    "Return (%)",
+    "Plan Result",
+]
+TRADEBOOK_CORE_HEADERS = [*TRADEBOOK_TARGET_HEADERS, *TRADEBOOK_EXIT_HEADERS]
+TRADEBOOK_NOTE_HEADERS = ["Notes"]
+TRADEBOOK_LEGACY_NOTE_HEADERS = ["Trade Thesis", "Market Conditions"]
+TRADEBOOK_LEGACY_HEADERS = [
+    *TRADEBOOK_CORE_HEADERS,
+    *TRADEBOOK_LEGACY_NOTE_HEADERS,
+]
+TRADEBOOK_HEADERS = [*TRADEBOOK_CORE_HEADERS, *TRADEBOOK_NOTE_HEADERS]
+TRADEBOOK_EXITS_HEADERS = [
+    "Exit ID",
+    "Trade ID",
+    "Exit Date",
+    "Exit Quantity",
+    "Exit Price",
+    "Realized P&L",
+    "Return (%)",
+    "Plan Result",
+    "Notes",
+    "Created At",
+]
 NON_STOCK_SHEET_NAMES = {
     NOTES_SHEET_NAME,
     IGNORED_SHEET_NAME,
     INVESTED_SHEET_NAME,
+    TRADEBOOK_SHEET_NAME,
+    TRADEBOOK_EXITS_SHEET_NAME,
 }
+MAX_TRADEBOOK_IMAGE_BYTES = 8 * 1024 * 1024
 MARKET_CAP_LABELS = {
     "largecap": "Large Cap",
     "midcap": "Mid Cap",
     "smallcap": "Small Cap",
 }
 MARKET_CAP_SORT_ORDER = {"large cap": 0, "mid cap": 1, "small cap": 2}
+
+SITE_NAV_CSS = """
+.site-header {
+  position:sticky; top:8px; z-index:30; display:flex; align-items:center;
+  justify-content:space-between; gap:18px; padding:12px 15px;
+  border:1px solid #ffffff20; border-radius:17px;
+  background:radial-gradient(ellipse at 12% 0%,#34436a 0,transparent 43%),
+    linear-gradient(120deg,#101b2d,#1b2942);
+  box-shadow:0 12px 30px #14223d2b; backdrop-filter:blur(14px);
+}
+.site-header::after {
+  position:absolute; right:18px; bottom:0; left:18px; height:1px;
+  background:linear-gradient(90deg,transparent,#c5f36b80,transparent);
+  content:"";
+}
+.site-brand {
+  display:flex; flex:none; align-items:center; gap:10px;
+  color:#f8faff; text-decoration:none;
+}
+.site-brand-mark {
+  display:grid; width:40px; height:40px; place-items:center;
+  border:1px solid #e4f9bd; border-radius:13px;
+  color:#17243a; background:linear-gradient(140deg,#e1f9b5,#c5f36b);
+  box-shadow:0 0 0 4px #c5f36b1c;
+  font-size:15px; font-weight:900;
+}
+.site-brand-copy { display:grid; gap:1px; }
+.site-brand-copy strong { color:#f8faff; font-size:14px; letter-spacing:.2px; }
+.site-brand-copy small {
+  color:#aebbd0; font-size:9px; font-weight:750; letter-spacing:1px;
+  text-transform:uppercase;
+}
+.site-navigation {
+  display:flex; flex:0 1 auto; flex-wrap:wrap; align-items:center;
+  justify-content:flex-end; gap:4px; max-width:100%; padding:4px;
+  border:1px solid #ffffff1f; border-radius:13px;
+  background:#ffffff0b; box-shadow:inset 0 1px 0 #ffffff0a;
+  backdrop-filter:blur(12px);
+}
+.site-nav-link,.site-nav-refresh {
+  display:inline-flex; min-height:36px; align-items:center; justify-content:center;
+  padding:0 12px; border:1px solid transparent; border-radius:9px;
+  color:#d5deed; font-size:11px; font-weight:750; text-decoration:none;
+  white-space:nowrap; transition:background .16s ease,color .16s ease,
+  border-color .16s ease,transform .16s ease;
+}
+.site-nav-link:hover,.site-nav-refresh:hover {
+  border-color:#ffffff26; color:#fff; background:#ffffff12;
+}
+.site-nav-link:focus-visible,.site-nav-refresh:focus-visible {
+  outline:3px solid #c5f36b; outline-offset:2px;
+}
+.site-nav-link[aria-current="page"] {
+  border-color:#e0f9b1; color:#17243a;
+  background:linear-gradient(140deg,#e1f9b5,#c5f36b);
+  box-shadow:0 4px 12px #c5f36b35;
+}
+.site-nav-refresh {
+  margin-left:3px; border-color:#ffffff28; color:#eff4fc; background:#ffffff0a;
+}
+@media(max-width:980px) {
+  .site-header { align-items:flex-start; flex-direction:column; gap:9px; }
+  .site-navigation { width:100%; justify-content:flex-start; }
+}
+@media(max-width:600px) {
+  .site-header { padding:10px; }
+  .site-navigation { justify-content:center; gap:3px; }
+  .site-nav-link,.site-nav-refresh { min-height:34px; padding:0 9px; font-size:10px; }
+}
+"""
+
+
+def _render_primary_navigation(
+    active_page: str, *, include_refresh: bool = False
+) -> str:
+    """Render the shared navigation links and mark the current page."""
+    links = (
+        ("dashboard", "Dashboard", "/"),
+        ("portfolio", "Portfolio", ZERODHA_PORTFOLIO_PATH),
+        ("shortlist", "Shortlist", "/short-listed-stocks"),
+        ("weekly", "Weekly Rankings", "/weekly-sector-rankings"),
+        ("tradebook", "Tradebook", "/tradebook"),
+    )
+    link_parts = []
+    for key, label, href in links:
+        current_page = " aria-current='page'" if key == active_page else ""
+        link_parts.append(
+            f'<a class="site-nav-link" href="{href}"{current_page}>{label}</a>'
+        )
+    link_html = "".join(link_parts)
+    refresh_link = (
+        '<a class="site-nav-refresh" href="/" title="Reload dashboard data">'
+        "Refresh data</a>"
+        if include_refresh
+        else ""
+    )
+    return (
+        '<header class="site-header">'
+        '<a class="site-brand" href="/" aria-label="Stock Scanner home">'
+        '<span class="site-brand-mark">S</span>'
+        '<span class="site-brand-copy"><strong>Stock Scanner</strong>'
+        "<small>Research workspace</small></span></a>"
+        '<nav class="site-navigation" aria-label="Primary navigation">'
+        f"{link_html}{refresh_link}</nav></header>"
+    )
 
 app = FastAPI(title="Sector Status Dashboard")
 app.include_router(zerodha_session_router)
@@ -72,6 +237,42 @@ class StockIgnoreUpdate(BaseModel):
 class StockInvestUpdate(BaseModel):
     symbol: str
     invested: bool
+
+
+class TradeRecordValidationError(ValueError):
+    """Raised when a submitted trade record is invalid."""
+
+
+class TradeRecordNotFoundError(LookupError):
+    """Raised when a tradebook record does not exist."""
+
+
+class TradeRecordAlreadyClosedError(ValueError):
+    """Raised when attempting to close an already closed trade."""
+
+
+class TradeRecordCreate(BaseModel):
+    symbol: str = Field(max_length=40)
+    buy_price: float
+    target_price: float
+    sector: str = Field(max_length=120)
+    industry: str = Field(max_length=120)
+    stop_loss: float
+    investment_amount: float
+    buy_date: date
+    notes: str = Field(default="", max_length=4000)
+    screenshot_base64: str = Field(
+        max_length=(MAX_TRADEBOOK_IMAGE_BYTES * 4 // 3) + 4
+    )
+
+
+class TradeExitCreate(BaseModel):
+    actual_buy_price: float | None = Field(default=None, gt=0)
+    position_quantity: int | None = Field(default=None, gt=0)
+    exit_quantity: int = Field(gt=0)
+    exit_price: float
+    exit_date: date
+    notes: str = Field(default="", max_length=4000)
 
 
 def _render_tradingview_link(
@@ -334,6 +535,841 @@ def save_stock_investment(
         masterdata_path,
         remove_from=(IGNORED_SHEET_NAME, "Ignored"),
     )
+
+
+def _combine_legacy_trade_notes(trade_thesis: Any, market_conditions: Any) -> str:
+    """Keep both legacy entry notes together when moving to the single Notes field."""
+    notes = []
+    if trade_thesis:
+        notes.append(f"Trade thesis:\n{trade_thesis}")
+    if market_conditions:
+        notes.append(f"Market conditions:\n{market_conditions}")
+    return "\n\n".join(notes)
+
+
+def _ensure_tradebook_sheet(workbook: Any) -> Any:
+    """Create the tradebook worksheet and return it, preserving other sheets."""
+    if TRADEBOOK_SHEET_NAME in workbook.sheetnames:
+        worksheet = workbook[TRADEBOOK_SHEET_NAME]
+        existing_headers = [
+            str(cell.value or "").strip() for cell in worksheet[1]
+        ]
+        if existing_headers == TRADEBOOK_LEGACY_HEADERS:
+            for row_number in range(2, worksheet.max_row + 1):
+                notes = _combine_legacy_trade_notes(
+                    worksheet.cell(row_number, 20).value,
+                    worksheet.cell(row_number, 21).value,
+                )
+                notes_cell = worksheet.cell(row_number, 20, value=notes)
+                notes_cell.data_type = "s"
+            worksheet.cell(row=1, column=20, value="Notes")
+            worksheet.delete_cols(21, 1)
+            existing_headers = TRADEBOOK_HEADERS.copy()
+        if existing_headers in (
+            TRADEBOOK_BASE_HEADERS,
+            TRADEBOOK_TARGET_HEADERS,
+            TRADEBOOK_CORE_HEADERS,
+            TRADEBOOK_HEADERS,
+        ):
+            target_needs_migration = existing_headers == TRADEBOOK_BASE_HEADERS
+            for column, header in enumerate(
+                TRADEBOOK_HEADERS[len(existing_headers) :],
+                start=len(existing_headers) + 1,
+            ):
+                header_cell = worksheet.cell(row=1, column=column, value=header)
+                header_cell.fill = PatternFill(fill_type="solid", fgColor="17243A")
+                header_cell.font = Font(color="FFFFFF", bold=True)
+            for column, width in {
+                "L": 14,
+                "M": 16,
+                "N": 12,
+                "O": 14,
+                "P": 15,
+                "Q": 17,
+                "R": 13,
+                "S": 28,
+                "T": 60,
+            }.items():
+                worksheet.column_dimensions[column].width = width
+            headers = {
+                str(cell.value).strip().casefold(): cell.column
+                for cell in worksheet[1]
+                if cell.value is not None
+            }
+            if target_needs_migration:
+                target_column = headers["target price"]
+                for row_number in range(2, worksheet.max_row + 1):
+                    buy_price = worksheet.cell(
+                        row_number, headers["buy price"]
+                    ).value
+                    stop_loss = worksheet.cell(
+                        row_number, headers["stop loss"]
+                    ).value
+                    ratio = worksheet.cell(
+                        row_number, headers["r:r (reward multiple)"]
+                    ).value
+                    try:
+                        buy_price = float(buy_price)
+                        stop_loss = float(stop_loss)
+                        ratio = float(ratio)
+                    except (TypeError, ValueError):
+                        continue
+                    if (
+                        math.isfinite(buy_price)
+                        and math.isfinite(stop_loss)
+                        and math.isfinite(ratio)
+                        and 0 < stop_loss < buy_price
+                        and ratio > 0
+                    ):
+                        worksheet.cell(
+                            row_number,
+                            target_column,
+                            value=buy_price + ratio * (buy_price - stop_loss),
+                        )
+            worksheet.auto_filter.ref = (
+                f"A1:{chr(64 + len(TRADEBOOK_HEADERS))}{worksheet.max_row}"
+            )
+        elif existing_headers != TRADEBOOK_HEADERS:
+            raise ValueError(
+                f"The '{TRADEBOOK_SHEET_NAME}' worksheet has unexpected columns."
+            )
+        return worksheet
+
+    worksheet = workbook.create_sheet(TRADEBOOK_SHEET_NAME)
+    worksheet.append(TRADEBOOK_HEADERS)
+    worksheet.freeze_panes = "A2"
+    worksheet.auto_filter.ref = f"A1:{chr(64 + len(TRADEBOOK_HEADERS))}1"
+    worksheet.sheet_view.showGridLines = False
+    for cell in worksheet[1]:
+        cell.fill = PatternFill(fill_type="solid", fgColor="17243A")
+        cell.font = Font(color="FFFFFF", bold=True)
+    for column, width in {
+        "A": 18,
+        "B": 16,
+        "C": 14,
+        "D": 24,
+        "E": 24,
+        "F": 14,
+        "G": 22,
+        "H": 20,
+        "I": 15,
+        "J": 44,
+        "K": 26,
+        "L": 14,
+        "M": 16,
+        "N": 12,
+        "O": 14,
+        "P": 15,
+        "Q": 17,
+        "R": 13,
+        "S": 28,
+        "T": 60,
+    }.items():
+        worksheet.column_dimensions[column].width = width
+    return worksheet
+
+
+def _ensure_tradebook_exits_sheet(workbook: Any) -> Any:
+    """Create the exit ledger and migrate any legacy single-exit records."""
+    if TRADEBOOK_EXITS_SHEET_NAME in workbook.sheetnames:
+        worksheet = workbook[TRADEBOOK_EXITS_SHEET_NAME]
+        existing_headers = [
+            str(cell.value or "").strip() for cell in worksheet[1]
+        ]
+        if existing_headers != TRADEBOOK_EXITS_HEADERS:
+            raise ValueError(
+                f"The '{TRADEBOOK_EXITS_SHEET_NAME}' worksheet has unexpected columns."
+            )
+        return worksheet
+
+    worksheet = workbook.create_sheet(TRADEBOOK_EXITS_SHEET_NAME)
+    worksheet.append(TRADEBOOK_EXITS_HEADERS)
+    worksheet.freeze_panes = "A2"
+    worksheet.auto_filter.ref = "A1:J1"
+    worksheet.sheet_view.showGridLines = False
+    for cell in worksheet[1]:
+        cell.fill = PatternFill(fill_type="solid", fgColor="17243A")
+        cell.font = Font(color="FFFFFF", bold=True)
+    for column, width in {
+        "A": 22,
+        "B": 36,
+        "C": 15,
+        "D": 16,
+        "E": 15,
+        "F": 17,
+        "G": 13,
+        "H": 26,
+        "I": 60,
+        "J": 26,
+    }.items():
+        worksheet.column_dimensions[column].width = width
+
+    tradebook = _ensure_tradebook_sheet(workbook)
+    trade_headers = {
+        str(cell.value).strip().casefold(): cell.column
+        for cell in tradebook[1]
+        if cell.value is not None
+    }
+    for row_number in range(2, tradebook.max_row + 1):
+        trade_id = tradebook.cell(row_number, trade_headers["trade id"]).value
+        actual_buy_price = tradebook.cell(
+            row_number, trade_headers["actual buy price"]
+        ).value
+        position_quantity = tradebook.cell(
+            row_number, trade_headers["quantity"]
+        ).value
+        exit_price = tradebook.cell(row_number, trade_headers["exit price"]).value
+        exit_date = tradebook.cell(row_number, trade_headers["exit date"]).value
+        if not all(
+            value is not None
+            for value in (trade_id, actual_buy_price, position_quantity, exit_price, exit_date)
+        ):
+            continue
+        position_quantity = int(position_quantity)
+        if position_quantity <= 0:
+            raise ValueError(
+                f"Trade '{trade_id}' has an invalid legacy exit quantity."
+            )
+        realized_pnl = tradebook.cell(
+            row_number, trade_headers["realized p&l"]
+        ).value
+        if realized_pnl is None:
+            realized_pnl = (
+                float(exit_price) - float(actual_buy_price)
+            ) * position_quantity
+        return_percent = tradebook.cell(
+            row_number, trade_headers["return (%)"]
+        ).value
+        if return_percent is None:
+            return_percent = (
+                float(realized_pnl)
+                / (float(actual_buy_price) * position_quantity)
+                * 100
+            )
+        worksheet.append(
+            [
+                f"legacy-{trade_id}",
+                str(trade_id),
+                str(exit_date),
+                position_quantity,
+                float(exit_price),
+                float(realized_pnl),
+                float(return_percent),
+                str(
+                    tradebook.cell(row_number, trade_headers["plan result"]).value
+                    or ""
+                ),
+                "",
+                str(
+                    tradebook.cell(row_number, trade_headers["created at"]).value
+                    or ""
+                ),
+            ]
+        )
+    worksheet.auto_filter.ref = f"A1:J{worksheet.max_row}"
+    return worksheet
+
+
+def load_tradebook(masterdata_path: Path = MASTERDATA_PATH) -> list[dict[str, Any]]:
+    """Load saved trade records from the optional Tradebook worksheet."""
+    workbook = load_workbook(masterdata_path, read_only=True, data_only=True)
+    try:
+        if TRADEBOOK_SHEET_NAME not in workbook.sheetnames:
+            return []
+        worksheet = workbook[TRADEBOOK_SHEET_NAME]
+        headers = {
+            str(cell.value).strip().casefold(): cell.column
+            for cell in worksheet[1]
+            if cell.value is not None
+        }
+        expected = {
+            "trade id",
+            "symbol",
+            "buy price",
+            "sector",
+            "industry",
+            "stop loss",
+            "r:r (reward multiple)",
+            "investment amount",
+            "buy date",
+            "screenshot",
+            "created at",
+        }
+        if not expected.issubset(headers):
+            raise ValueError(
+                f"The '{TRADEBOOK_SHEET_NAME}' worksheet is missing required columns."
+            )
+
+        trade_rows = list(worksheet.iter_rows(min_row=2, values_only=True))
+
+        def optional_number(row: Any, row_headers: dict[str, int], name: str) -> float | None:
+            if name not in row_headers or row[row_headers[name] - 1] is None:
+                return None
+            return float(row[row_headers[name] - 1])
+
+        def optional_text(row: Any, row_headers: dict[str, int], name: str) -> str:
+            if name not in row_headers:
+                return ""
+            return str(row[row_headers[name] - 1] or "")
+
+        exits_by_trade: dict[str, list[dict[str, Any]]] = {}
+        if TRADEBOOK_EXITS_SHEET_NAME in workbook.sheetnames:
+            exits_worksheet = workbook[TRADEBOOK_EXITS_SHEET_NAME]
+            exit_headers = {
+                str(cell.value).strip().casefold(): cell.column
+                for cell in exits_worksheet[1]
+                if cell.value is not None
+            }
+            if not set(TRADEBOOK_EXITS_HEADERS).issubset(
+                {str(cell.value) for cell in exits_worksheet[1] if cell.value is not None}
+            ):
+                raise ValueError(
+                    f"The '{TRADEBOOK_EXITS_SHEET_NAME}' worksheet is missing required columns."
+                )
+            for row in exits_worksheet.iter_rows(min_row=2, values_only=True):
+                trade_id = optional_text(row, exit_headers, "trade id")
+                if not trade_id:
+                    continue
+                exit_entry = {
+                    "exit_id": optional_text(row, exit_headers, "exit id"),
+                    "exit_date": optional_text(row, exit_headers, "exit date"),
+                    "quantity": int(
+                        optional_number(row, exit_headers, "exit quantity") or 0
+                    ),
+                    "exit_price": optional_number(row, exit_headers, "exit price") or 0,
+                    "realized_pnl": optional_number(
+                        row, exit_headers, "realized p&l"
+                    ) or 0,
+                    "return_percent": optional_number(
+                        row, exit_headers, "return (%)"
+                    ),
+                    "plan_result": optional_text(row, exit_headers, "plan result"),
+                    "notes": optional_text(row, exit_headers, "notes"),
+                    "created_at": optional_text(row, exit_headers, "created at"),
+                }
+                exits_by_trade.setdefault(trade_id, []).append(exit_entry)
+
+        trades = []
+        for row in trade_rows:
+            trade_id_value = row[headers["trade id"] - 1]
+            if trade_id_value is None:
+                continue
+            trade_id = str(trade_id_value)
+
+            actual_buy_price = optional_number(row, headers, "actual buy price")
+            quantity_value = optional_number(row, headers, "quantity")
+            quantity = int(quantity_value) if quantity_value is not None else None
+            exits = exits_by_trade.get(trade_id, [])
+            if (
+                TRADEBOOK_EXITS_SHEET_NAME not in workbook.sheetnames
+                and actual_buy_price is not None
+                and quantity is not None
+                and optional_number(row, headers, "exit price") is not None
+            ):
+                legacy_exit_price = optional_number(row, headers, "exit price") or 0
+                legacy_exit_quantity = quantity
+                legacy_pnl = optional_number(row, headers, "realized p&l")
+                if legacy_pnl is None:
+                    legacy_pnl = (
+                        legacy_exit_price - actual_buy_price
+                    ) * legacy_exit_quantity
+                legacy_return = optional_number(row, headers, "return (%)")
+                if legacy_return is None and actual_buy_price * quantity:
+                    legacy_return = legacy_pnl / (actual_buy_price * quantity) * 100
+                exits = [
+                    {
+                        "exit_id": f"legacy-{trade_id}",
+                        "exit_date": optional_text(row, headers, "exit date"),
+                        "quantity": legacy_exit_quantity,
+                        "exit_price": legacy_exit_price,
+                        "realized_pnl": legacy_pnl,
+                        "return_percent": legacy_return,
+                        "plan_result": optional_text(row, headers, "plan result"),
+                        "notes": "",
+                        "created_at": optional_text(row, headers, "created at"),
+                    }
+                ]
+
+            exits.sort(
+                key=lambda entry: (
+                    entry["exit_date"],
+                    entry["created_at"],
+                    entry["exit_id"],
+                )
+            )
+            exited_quantity = sum(entry["quantity"] for entry in exits)
+            remaining_quantity = (
+                quantity - exited_quantity if quantity is not None else None
+            )
+            if remaining_quantity is not None and remaining_quantity < 0:
+                raise ValueError(
+                    f"Trade '{trade_id}' has exits greater than its bought quantity."
+                )
+            total_exit_value = sum(
+                entry["exit_price"] * entry["quantity"] for entry in exits
+            )
+            average_exit_price = (
+                total_exit_value / exited_quantity if exited_quantity else None
+            )
+            realized_pnl = (
+                sum(entry["realized_pnl"] for entry in exits)
+                if exits
+                else optional_number(row, headers, "realized p&l")
+            )
+            total_cost = (
+                actual_buy_price * quantity
+                if actual_buy_price is not None and quantity is not None
+                else None
+            )
+            return_percent = (
+                realized_pnl / total_cost * 100
+                if realized_pnl is not None and total_cost
+                else optional_number(row, headers, "return (%)")
+            )
+            plan_results = {
+                entry["plan_result"] for entry in exits if entry["plan_result"]
+            }
+            if exits and remaining_quantity and remaining_quantity > 0:
+                plan_result = "Partially exited"
+            elif len(plan_results) > 1:
+                plan_result = "Mixed vs plan"
+            elif plan_results:
+                plan_result = next(iter(plan_results))
+            else:
+                plan_result = optional_text(row, headers, "plan result")
+
+            notes = optional_text(row, headers, "notes")
+            if "notes" not in headers:
+                notes = _combine_legacy_trade_notes(
+                    optional_text(row, headers, "trade thesis"),
+                    optional_text(row, headers, "market conditions"),
+                )
+
+            trades.append(
+                {
+                    "trade_id": trade_id,
+                    "symbol": optional_text(row, headers, "symbol"),
+                    "buy_price": float(row[headers["buy price"] - 1]),
+                    "sector": optional_text(row, headers, "sector"),
+                    "industry": optional_text(row, headers, "industry"),
+                    "stop_loss": float(row[headers["stop loss"] - 1]),
+                    "risk_reward_ratio": float(
+                        row[headers["r:r (reward multiple)"] - 1]
+                    ),
+                    "target_price": optional_number(row, headers, "target price"),
+                    "investment_amount": float(
+                        row[headers["investment amount"] - 1]
+                    ),
+                    "buy_date": str(row[headers["buy date"] - 1]),
+                    "screenshot": optional_text(row, headers, "screenshot"),
+                    "created_at": optional_text(row, headers, "created at"),
+                    "actual_buy_price": actual_buy_price,
+                    "quantity": quantity,
+                    "exited_quantity": exited_quantity,
+                    "remaining_quantity": remaining_quantity,
+                    "exit_price": average_exit_price,
+                    "exit_date": exits[-1]["exit_date"] if exits else None,
+                    "realized_pnl": realized_pnl,
+                    "return_percent": return_percent,
+                    "plan_result": plan_result,
+                    "is_closed": (
+                        quantity is not None
+                        and remaining_quantity == 0
+                    ),
+                    "exits": exits,
+                    "notes": notes,
+                }
+            )
+        return trades
+    finally:
+        workbook.close()
+
+
+def save_trade_record(
+    trade: TradeRecordCreate,
+    masterdata_path: Path | None = None,
+    images_path: Path | None = None,
+) -> dict[str, Any]:
+    """Validate and save one planned trade and its screenshot."""
+    masterdata_path = masterdata_path or MASTERDATA_PATH
+    images_path = images_path or TRADEBOOK_IMAGES_PATH
+    symbol = trade.symbol.strip().upper()
+    if not symbol or len(symbol) > 40:
+        raise TradeRecordValidationError("Enter a valid stock symbol.")
+    if not trade.sector.strip() or not trade.industry.strip():
+        raise TradeRecordValidationError("Sector and industry are required.")
+    for value, label in (
+        (trade.buy_price, "Buy price"),
+        (trade.target_price, "Target price"),
+        (trade.stop_loss, "Stop loss"),
+        (trade.investment_amount, "Investment amount"),
+    ):
+        if not math.isfinite(value) or value <= 0:
+            raise TradeRecordValidationError(
+                f"{label} must be a positive finite number."
+            )
+    if not trade.stop_loss < trade.buy_price < trade.target_price:
+        raise TradeRecordValidationError(
+            "For a long trade, stop loss must be below buy price and target above it."
+        )
+    risk_reward_ratio = (trade.target_price - trade.buy_price) / (
+        trade.buy_price - trade.stop_loss
+    )
+    if not math.isfinite(risk_reward_ratio) or risk_reward_ratio <= 0:
+        raise TradeRecordValidationError("Risk/reward ratio could not be calculated.")
+
+    try:
+        image_bytes = base64.b64decode(
+            trade.screenshot_base64.encode("ascii"), validate=True
+        )
+    except (UnicodeEncodeError, binascii.Error, ValueError) as exc:
+        raise TradeRecordValidationError(
+            "The uploaded screenshot is not valid base64 data."
+        ) from exc
+    if not image_bytes or len(image_bytes) > MAX_TRADEBOOK_IMAGE_BYTES:
+        raise TradeRecordValidationError("The screenshot must be no larger than 8 MB.")
+    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        image_extension = ".png"
+    elif image_bytes.startswith(b"\xff\xd8\xff"):
+        image_extension = ".jpg"
+    elif image_bytes.startswith(b"RIFF") and image_bytes[8:12] == b"WEBP":
+        image_extension = ".webp"
+    else:
+        raise TradeRecordValidationError("Upload a PNG, JPEG, or WebP screenshot.")
+
+    trade_id = uuid.uuid4().hex
+    image_filename = f"{trade_id}{image_extension}"
+    image_path = images_path / image_filename
+    temp_path: Path | None = None
+    created_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    try:
+        with MASTERDATA_WRITE_LOCK:
+            images_path.mkdir(parents=True, exist_ok=True)
+            image_path.write_bytes(image_bytes)
+            workbook = load_workbook(masterdata_path)
+            try:
+                worksheet = _ensure_tradebook_sheet(workbook)
+                worksheet.insert_rows(2)
+                values = [
+                    trade_id,
+                    symbol,
+                    trade.buy_price,
+                    trade.sector.strip(),
+                    trade.industry.strip(),
+                    trade.stop_loss,
+                    risk_reward_ratio,
+                    trade.investment_amount,
+                    trade.buy_date.isoformat(),
+                    image_filename,
+                    created_at,
+                    trade.target_price,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    trade.notes.strip(),
+                ]
+                for column, value in enumerate(values, start=1):
+                    cell = worksheet.cell(row=2, column=column, value=value)
+                    if isinstance(value, str):
+                        cell.data_type = "s"
+                worksheet.cell(row=2, column=10).hyperlink = (
+                    f"../tradebook_images/{image_filename}"
+                )
+                worksheet.auto_filter.ref = (
+                    f"A1:{chr(64 + len(TRADEBOOK_HEADERS))}{worksheet.max_row}"
+                )
+                with tempfile.NamedTemporaryFile(
+                    dir=masterdata_path.parent,
+                    prefix=f".{masterdata_path.stem}-",
+                    suffix=".xlsx",
+                    delete=False,
+                ) as temporary_file:
+                    temp_path = Path(temporary_file.name)
+                workbook.save(temp_path)
+            finally:
+                workbook.close()
+            os.replace(temp_path, masterdata_path)
+            temp_path = None
+    except Exception:
+        if image_path.exists():
+            image_path.unlink()
+        raise
+    finally:
+        if temp_path and temp_path.exists():
+            temp_path.unlink()
+
+    return {
+        "trade_id": trade_id,
+        "symbol": symbol,
+        "buy_price": trade.buy_price,
+        "sector": trade.sector.strip(),
+        "industry": trade.industry.strip(),
+        "stop_loss": trade.stop_loss,
+        "risk_reward_ratio": risk_reward_ratio,
+        "target_price": trade.target_price,
+        "investment_amount": trade.investment_amount,
+        "buy_date": trade.buy_date.isoformat(),
+        "notes": trade.notes.strip(),
+        "screenshot": image_filename,
+        "created_at": created_at,
+    }
+
+
+def record_trade_exit(
+    trade_id: str,
+    exit_record: TradeExitCreate,
+    masterdata_path: Path | None = None,
+) -> dict[str, Any]:
+    """Record one exit fill and update the position's cumulative outcome."""
+    masterdata_path = masterdata_path or MASTERDATA_PATH
+    for value, label in ((exit_record.exit_price, "Exit price"),):
+        if not math.isfinite(value) or value <= 0:
+            raise TradeRecordValidationError(
+                f"{label} must be a positive finite number."
+            )
+
+    temporary_path: Path | None = None
+    try:
+        with MASTERDATA_WRITE_LOCK:
+            workbook = load_workbook(masterdata_path)
+            try:
+                worksheet = _ensure_tradebook_sheet(workbook)
+                exits_worksheet = _ensure_tradebook_exits_sheet(workbook)
+                headers = {
+                    str(cell.value).strip().casefold(): cell.column
+                    for cell in worksheet[1]
+                    if cell.value is not None
+                }
+                matching_rows = [
+                    row_number
+                    for row_number in range(2, worksheet.max_row + 1)
+                    if str(
+                        worksheet.cell(row_number, headers["trade id"]).value or ""
+                    )
+                    == trade_id
+                ]
+                if not matching_rows:
+                    raise TradeRecordNotFoundError("Trade record not found.")
+                if len(matching_rows) > 1:
+                    raise ValueError(f"Duplicate trade ID: {trade_id}")
+                row_number = matching_rows[0]
+                stored_buy_price = worksheet.cell(
+                    row_number, headers["actual buy price"]
+                ).value
+                stored_quantity = worksheet.cell(
+                    row_number, headers["quantity"]
+                ).value
+                if stored_buy_price is None and stored_quantity is None:
+                    if (
+                        exit_record.actual_buy_price is None
+                        or exit_record.position_quantity is None
+                    ):
+                        raise TradeRecordValidationError(
+                            "Enter the actual average buy price and total shares on the first exit."
+                        )
+                    actual_buy_price = exit_record.actual_buy_price
+                    position_quantity = exit_record.position_quantity
+                elif stored_buy_price is not None and stored_quantity is not None:
+                    if (
+                        exit_record.actual_buy_price is not None
+                        or exit_record.position_quantity is not None
+                    ):
+                        raise TradeRecordValidationError(
+                            "Actual buy price and total shares are already recorded for this trade."
+                        )
+                    actual_buy_price = float(stored_buy_price)
+                    position_quantity = int(stored_quantity)
+                else:
+                    raise ValueError(
+                        f"Trade '{trade_id}' has incomplete position details."
+                    )
+
+                if not math.isfinite(actual_buy_price) or actual_buy_price <= 0:
+                    raise TradeRecordValidationError(
+                        "Actual buy price must be a positive finite number."
+                    )
+                if position_quantity <= 0 or exit_record.exit_quantity <= 0:
+                    raise TradeRecordValidationError(
+                        "Share quantities must be positive whole numbers."
+                    )
+
+                exits_headers = {
+                    str(cell.value).strip().casefold(): cell.column
+                    for cell in exits_worksheet[1]
+                    if cell.value is not None
+                }
+                previous_exits = []
+                for exit_row in exits_worksheet.iter_rows(
+                    min_row=2, values_only=True
+                ):
+                    if str(
+                        exit_row[exits_headers["trade id"] - 1] or ""
+                    ) == trade_id:
+                        previous_exits.append(
+                            {
+                                "quantity": int(
+                                    exit_row[exits_headers["exit quantity"] - 1]
+                                ),
+                                "exit_price": float(
+                                    exit_row[exits_headers["exit price"] - 1]
+                                ),
+                                "realized_pnl": float(
+                                    exit_row[exits_headers["realized p&l"] - 1]
+                                ),
+                                "plan_result": str(
+                                    exit_row[exits_headers["plan result"] - 1] or ""
+                                ),
+                                "exit_date": str(
+                                    exit_row[exits_headers["exit date"] - 1] or ""
+                                ),
+                            }
+                        )
+                exited_quantity = sum(
+                    previous_exit["quantity"] for previous_exit in previous_exits
+                )
+                remaining_quantity = position_quantity - exited_quantity
+                if remaining_quantity <= 0:
+                    raise TradeRecordAlreadyClosedError(
+                        "This trade has no shares remaining to exit."
+                    )
+                if exit_record.exit_quantity > remaining_quantity:
+                    raise TradeRecordValidationError(
+                        f"Cannot exit {exit_record.exit_quantity} shares; "
+                        f"only {remaining_quantity} remain."
+                    )
+
+                target_price = float(
+                    worksheet.cell(row_number, headers["target price"]).value
+                )
+                stop_loss = float(
+                    worksheet.cell(row_number, headers["stop loss"]).value
+                )
+                if exit_record.exit_price >= target_price:
+                    plan_result = "At or above target"
+                elif exit_record.exit_price <= stop_loss:
+                    plan_result = "At or below stop"
+                else:
+                    plan_result = "Between stop and target"
+
+                cost_basis = actual_buy_price * exit_record.exit_quantity
+                realized_pnl = (
+                    exit_record.exit_price - actual_buy_price
+                ) * exit_record.exit_quantity
+                exit_return_percent = realized_pnl / cost_basis * 100
+                if not all(
+                    math.isfinite(value)
+                    for value in (cost_basis, realized_pnl, exit_return_percent)
+                ):
+                    raise TradeRecordValidationError(
+                        "The realized result is outside the supported range."
+                    )
+                created_at = datetime.now().astimezone().isoformat(timespec="seconds")
+                exit_id = uuid.uuid4().hex
+                exits_worksheet.append(
+                    [
+                        exit_id,
+                        trade_id,
+                        exit_record.exit_date.isoformat(),
+                        exit_record.exit_quantity,
+                        exit_record.exit_price,
+                        realized_pnl,
+                        exit_return_percent,
+                        plan_result,
+                        exit_record.notes.strip(),
+                        created_at,
+                    ]
+                )
+                for cell in exits_worksheet[exits_worksheet.max_row]:
+                    if isinstance(cell.value, str):
+                        cell.data_type = "s"
+                exits_worksheet.auto_filter.ref = (
+                    f"A1:J{exits_worksheet.max_row}"
+                )
+
+                all_exits = previous_exits + [
+                    {
+                        "quantity": exit_record.exit_quantity,
+                        "exit_price": exit_record.exit_price,
+                        "realized_pnl": realized_pnl,
+                        "plan_result": plan_result,
+                        "exit_date": exit_record.exit_date.isoformat(),
+                    }
+                ]
+                exited_quantity += exit_record.exit_quantity
+                remaining_quantity = position_quantity - exited_quantity
+                cumulative_pnl = sum(
+                    entry["realized_pnl"] for entry in all_exits
+                )
+                average_exit_price = sum(
+                    entry["exit_price"] * entry["quantity"] for entry in all_exits
+                ) / exited_quantity
+                total_return_percent = (
+                    cumulative_pnl / (actual_buy_price * position_quantity) * 100
+                )
+                plan_results = {
+                    entry["plan_result"]
+                    for entry in all_exits
+                    if entry["plan_result"]
+                }
+                if remaining_quantity:
+                    summary_result = "Partially exited"
+                elif len(plan_results) > 1:
+                    summary_result = "Mixed vs plan"
+                else:
+                    summary_result = next(iter(plan_results), "")
+                latest_exit_date = max(
+                    entry["exit_date"] for entry in all_exits
+                )
+                values = {
+                    "actual buy price": actual_buy_price,
+                    "quantity": position_quantity,
+                    "exit price": average_exit_price,
+                    "exit date": latest_exit_date,
+                    "realized p&l": cumulative_pnl,
+                    "return (%)": total_return_percent,
+                    "plan result": summary_result,
+                }
+                for header, value in values.items():
+                    cell = worksheet.cell(row_number, headers[header], value=value)
+                    if isinstance(value, str):
+                        cell.data_type = "s"
+
+                with tempfile.NamedTemporaryFile(
+                    dir=masterdata_path.parent,
+                    prefix=f".{masterdata_path.stem}-",
+                    suffix=".xlsx",
+                    delete=False,
+                ) as temporary_file:
+                    temporary_path = Path(temporary_file.name)
+                workbook.save(temporary_path)
+            finally:
+                workbook.close()
+            os.replace(temporary_path, masterdata_path)
+            temporary_path = None
+    finally:
+        if temporary_path and temporary_path.exists():
+            temporary_path.unlink()
+
+    return {
+        "trade_id": trade_id,
+        "exit_id": exit_id,
+        "actual_buy_price": actual_buy_price,
+        "quantity": exit_record.exit_quantity,
+        "position_quantity": position_quantity,
+        "remaining_quantity": remaining_quantity,
+        "exit_price": exit_record.exit_price,
+        "exit_date": exit_record.exit_date.isoformat(),
+        "realized_pnl": realized_pnl,
+        "cumulative_realized_pnl": cumulative_pnl,
+        "return_percent": total_return_percent,
+        "plan_result": plan_result,
+        "is_closed": remaining_quantity == 0,
+        "notes": exit_record.notes.strip(),
+    }
 
 
 def _normalize_market_caps(data: pd.DataFrame) -> pd.Series:
@@ -952,6 +1988,7 @@ def home() -> HTMLResponse:
 :root {{ color-scheme: light; --ink:#17243a; --muted:#758198; --line:#e7ebf1;
   --accent:#6558e8; --mint:#c5f36b; --paper:#f4f6fb; }}
 * {{ box-sizing:border-box; }}
+{SITE_NAV_CSS}
 html {{ scroll-behavior:smooth; }}
 body {{ margin:0; background:var(--paper); color:var(--ink);
   font:15px/1.5 Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }}
@@ -1079,13 +2116,7 @@ h1 {{ margin:7px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.13;
 {SYMBOL_COPY_CSS}
 </style></head>
 <body><main class="shell">
-<header class="topbar"><div class="brand"><span class="brand-mark">S</span>
-<span>STOCK SCANNER <span style="color:#9099ab">/ SECTOR PULSE</span></span></div>
-<div class="actions"><a class="weekly-button" href="{ZERODHA_PORTFOLIO_PATH}">
-Zerodha Portfolio</a>
-<a class="weekly-button" href="/short-listed-stocks">
-Short Listed Stocks</a><a class="weekly-button" href="/weekly-sector-rankings">
-Weekly Sector Rankings</a><a class="refresh" href="/">Refresh data</a></div></header>
+{_render_primary_navigation("dashboard", include_refresh=True)}
 <section class="hero"><div><span class="eyebrow">BACKTEST SECTOR OVERVIEW</span>
 <h1>Where the stocks are.</h1>
 <p>See which sectors are showing up most in your monthly stock selection.</p>
@@ -1180,12 +2211,25 @@ def zerodha_portfolio() -> Response:
         return RedirectResponse("/login", status_code=303)
     except KiteException as error:
         return HTMLResponse(
-            "<!doctype html><html lang='en'><meta charset='utf-8'>"
-            "<title>Zerodha Portfolio</title><body><main>"
-            "<h1>Unable to load Zerodha holdings</h1>"
-            f"<p>{html.escape(str(error), quote=True)}</p>"
-            "<a href='/login'>Refresh Zerodha login</a>"
-            "</main></body></html>",
+            f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zerodha Portfolio | Stock Scanner</title><style>
+* {{ box-sizing:border-box; }}
+{SITE_NAV_CSS}
+body {{ margin:0; background:#f4f6fb; color:#17243a;
+  font:15px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }}
+.error-shell {{ max-width:1300px; margin:auto; padding:24px clamp(16px,3vw,42px); }}
+.portfolio-error {{ max-width:860px; margin:34px auto; padding:24px;
+  border:1px solid #f0d2d2; border-radius:14px; color:#8d3338; background:#fff3f3; }}
+.portfolio-error h1 {{ margin:0 0 8px; font-size:21px; }}
+.portfolio-error p {{ margin:0 0 14px; }}
+.portfolio-error a {{ color:#5f58c2; font-weight:750; }}
+</style></head><body><main class="error-shell">
+{_render_primary_navigation("portfolio")}
+<section class="portfolio-error"><h1>Unable to load Zerodha holdings</h1>
+<p>{html.escape(str(error), quote=True)}</p>
+<a href="/login">Refresh Zerodha login</a></section>
+</main></body></html>""",
             status_code=502,
         )
 
@@ -1263,6 +2307,7 @@ def zerodha_portfolio() -> Response:
 :root {{ --ink:#17243a; --muted:#758198; --line:#e7ebf1; --accent:#6558e8;
   --mint:#c5f36b; --paper:#f4f6fb; }}
 * {{ box-sizing:border-box; }}
+{SITE_NAV_CSS}
 body {{ margin:0; color:var(--ink); background:var(--paper);
   font:15px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }}
 a {{ color:inherit; }}
@@ -1320,9 +2365,7 @@ tbody tr:hover {{ background:#fbfcff; }}
 {SYMBOL_COPY_CSS}
 </style></head>
 <body><main class="shell">
-<header class="topbar"><div class="brand"><span class="brand-mark">S</span>
-STOCK SCANNER <span style="color:#9099ab">/ ZERODHA PORTFOLIO</span></div>
-<a class="back" href="/">← Back to dashboard</a></header>
+{_render_primary_navigation("portfolio")}
 <section class="hero"><div><span class="eyebrow">LIVE DELIVERY HOLDINGS</span>
 <h1>Your Zerodha portfolio</h1>
 <p>Symbols and account values from Kite, enriched with your scanner's company and sector data.</p>
@@ -1350,6 +2393,645 @@ are matched from the local stock master and latest scan data.</footer>
 def sector_summary_api() -> JSONResponse:
     """Expose the same monthly rankings as JSON for integrations."""
     return JSONResponse(content=build_sector_summary())
+
+
+def _render_tradebook_row(trade: dict[str, Any]) -> str:
+    """Render one planned position, its exit fills, and its chart screenshot."""
+    symbol = str(trade["symbol"])
+    trade_id = str(trade["trade_id"])
+    escaped_trade_id = html.escape(trade_id, quote=True)
+    screenshot = str(trade["screenshot"])
+    screenshot_url = f"/tradebook-images/{quote(screenshot, safe='')}"
+    ratio = float(trade["risk_reward_ratio"])
+    target_price = trade.get("target_price")
+    target_display = (
+        f"₹{float(target_price):,.2f}" if target_price is not None else "—"
+    )
+    exit_price = trade.get("exit_price")
+    is_closed = bool(trade.get("is_closed", exit_price is not None))
+    actual_buy_price = trade.get("actual_buy_price")
+    quantity = trade.get("quantity")
+    exited_quantity = int(trade.get("exited_quantity") or 0)
+    remaining_quantity = trade.get("remaining_quantity")
+    is_partial = not is_closed and exited_quantity > 0
+    status_text = "CLOSED" if is_closed else "PARTIAL" if is_partial else "OPEN"
+    status_class = "closed" if is_closed else "partial" if is_partial else "open"
+    status_cell = f"<span class='trade-status {status_class}'>{status_text}</span>"
+    exit_date = trade.get("exit_date")
+    realized_pnl = trade.get("realized_pnl")
+    return_percent = trade.get("return_percent")
+    exits = trade.get("exits") or []
+    pnl_class = (
+        "profit"
+        if realized_pnl is not None and float(realized_pnl) > 0
+        else "loss"
+        if realized_pnl is not None and float(realized_pnl) < 0
+        else "even"
+    )
+    if realized_pnl is None:
+        pnl_display = "—"
+    elif float(realized_pnl) > 0:
+        pnl_display = f"+₹{float(realized_pnl):,.2f}"
+    elif float(realized_pnl) < 0:
+        pnl_display = f"-₹{abs(float(realized_pnl)):,.2f}"
+    else:
+        pnl_display = "₹0.00"
+    return_display = (
+        f"{'+' if float(return_percent) > 0 else ''}{float(return_percent):.2f}%"
+        if return_percent is not None
+        else "—"
+    )
+    position_fields = (
+        "<label>Actual average buy (₹)"
+        "<input name='actual_buy_price' type='number' min='0.01' step='0.01' "
+        "placeholder='Actual fill' required></label>"
+        "<label>Total shares bought"
+        "<input name='position_quantity' type='number' min='1' step='1' "
+        "placeholder='Whole shares' required></label>"
+        if actual_buy_price is None or quantity is None
+        else ""
+    )
+    close_action = (
+        "<span class='trade-status closed'>All shares exited</span>"
+        if is_closed
+        else (
+            "<details class='close-trade-details'><summary>"
+            f"{'Add another exit' if is_partial else 'Record first exit'}</summary>"
+            "<form class='trade-exit-form' "
+            f"data-trade-id='{escaped_trade_id}'>"
+            f"{position_fields}"
+            "<label>Shares sold this time"
+            "<input name='exit_quantity' type='number' min='1' step='1' "
+            f"max='{remaining_quantity or ''}' placeholder='Exit quantity' required></label>"
+            "<label>Sell price (₹)"
+            "<input name='exit_price' type='number' min='0.01' step='0.01' "
+            "placeholder='Exit fill' required></label>"
+            "<label>Exit date"
+            f"<input name='exit_date' type='date' value='{date.today().isoformat()}' "
+            "required></label>"
+            "<label class='exit-notes-field'>Notes for this exit"
+            "<textarea name='notes' maxlength='4000' rows='3' "
+            "placeholder='Why are you exiting? Did it follow the plan?'></textarea></label>"
+            "<button class='close-save-button' type='submit'>Save exit fill</button>"
+            "<span class='close-status' aria-live='polite'></span>"
+            "</form></details>"
+        )
+    )
+    actual_buy_display = (
+        f"₹{float(actual_buy_price):,.2f}"
+        if actual_buy_price is not None
+        else "—"
+    )
+    quantity_display = f"{quantity:,.0f}" if quantity is not None else "—"
+    exited_display = f"{exited_quantity:,.0f}"
+    remaining_display = (
+        f"{int(remaining_quantity):,}" if remaining_quantity is not None else "—"
+    )
+    exit_display = f"₹{float(exit_price):,.2f}" if exit_price is not None else "—"
+    plan_result = html.escape(str(trade.get("plan_result") or "—"))
+    notes = html.escape(str(trade.get("notes") or ""))
+    notes_display = (
+        notes or "<span class='empty-note'>No entry notes recorded.</span>"
+    )
+    def render_exit_note(exit_entry: dict[str, Any]) -> str:
+        exit_note = html.escape(str(exit_entry.get("notes") or ""))
+        exit_note_display = (
+            exit_note or "<span class='empty-note'>No note recorded for this exit.</span>"
+        )
+        return (
+            "<article class='exit-note'><header><strong>"
+            f"{int(exit_entry['quantity']):,} shares · "
+            f"₹{float(exit_entry['exit_price']):,.2f}</strong>"
+            f"<span>{html.escape(str(exit_entry['exit_date']))} · "
+            f"{html.escape(str(exit_entry['plan_result'] or '—'))}</span>"
+            f"</header><p>{exit_note_display}</p></article>"
+        )
+
+    exit_notes = "".join(render_exit_note(exit_entry) for exit_entry in exits)
+    exit_notes_display = (
+        exit_notes or "<p class='empty-note'>No exits recorded yet.</p>"
+    )
+    plan_metrics = "".join(
+        (
+            f"<div class='trade-metric'><span>{label}</span>"
+            f"<strong>{value}</strong></div>"
+        )
+        for label, value in (
+            ("Planned buy", f"₹{float(trade['buy_price']):,.2f}"),
+            ("Target", target_display),
+            ("Stop loss", f"₹{float(trade['stop_loss']):,.2f}"),
+            ("Risk : reward", f"<span class='rr-pill'>1 : {ratio:g}</span>"),
+            (
+                "Planned capital",
+                f"₹{float(trade['investment_amount']):,.2f}",
+            ),
+            ("Planned date", html.escape(str(trade["buy_date"]))),
+            ("Sector", html.escape(str(trade["sector"]))),
+            ("Industry", html.escape(str(trade["industry"]))),
+        )
+    )
+    result_metrics = "".join(
+        (
+            f"<div class='trade-metric'><span>{label}</span>"
+            f"<strong class='{value_class}'>{value}</strong></div>"
+        )
+        for label, value, value_class in (
+            ("Actual buy", actual_buy_display, ""),
+            ("Shares bought", quantity_display, ""),
+            ("Shares exited", exited_display, ""),
+            ("Shares remaining", remaining_display, ""),
+            ("Average exit", exit_display, ""),
+            ("Latest exit date", html.escape(str(exit_date or "—")), ""),
+            ("Realized P&amp;L", pnl_display, f"realized-pnl {pnl_class}"),
+            ("Return", return_display, f"realized-return {pnl_class}"),
+            ("Plan comparison", plan_result, "plan-result"),
+        )
+    )
+    return (
+        "<article class='trade-card'>"
+        "<header class='trade-card-header'><div class='trade-identity'>"
+        f"<div class='trade-symbol'>{_render_tradingview_link(symbol, 'trade-symbol-link')}</div>"
+        "</div><div class='trade-card-tools'>"
+        f"{status_cell}"
+        f"<a class='screenshot-link' href='{screenshot_url}' target='_blank' "
+        "rel='noopener noreferrer' "
+        f"aria-label='View {html.escape(symbol, quote=True)} TradingView screenshot'>"
+        f"<img src='{screenshot_url}' alt='TradingView setup for "
+        f"{html.escape(symbol, quote=True)}' loading='lazy'>"
+        "<span>Chart setup</span></a></div></header>"
+        "<div class='trade-card-phases'><section class='trade-phase'><header class='phase-heading'>"
+        "<h3>Trade plan</h3><span>ENTRY SETUP</span></header>"
+        f"<div class='trade-metrics-grid plan-grid'>{plan_metrics}</div></section>"
+        "<section class='trade-phase outcome-phase'><header class='phase-heading'>"
+        "<h3>Exit &amp; outcome</h3><span>"
+        f"{'FULLY EXITED' if is_closed else 'PARTIAL EXITS' if is_partial else 'AWAITING EXIT'}</span></header>"
+        f"<div class='trade-metrics-grid result-grid'>{result_metrics}</div></section></div>"
+        "<section class='trade-notes-grid' aria-label='Entry and exit notes'>"
+        "<div class='notes-panel entry-notes-panel'><h3>Entry notes</h3>"
+        f"<p>{notes_display}</p></div>"
+        "<div class='notes-panel exit-notes-panel'><h3>Exit notes</h3>"
+        f"{exit_notes_display}</div></section>"
+        f"<div class='trade-card-action'>{close_action}</div>"
+        "</article>"
+    )
+
+
+@app.get("/tradebook", response_class=HTMLResponse)
+def tradebook_page() -> HTMLResponse:
+    """Show the trade-planning form and saved trade records."""
+    try:
+        trades = load_tradebook()
+    except (OSError, ValueError) as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Could not read the tradebook: {exc}"
+        ) from exc
+
+    planned_capital = sum(float(trade["investment_amount"]) for trade in trades)
+    open_trade_count = sum(
+        not trade.get("is_closed", trade.get("exit_price") is not None)
+        for trade in trades
+    )
+    closed_trade_pnl = sum(
+        float(trade["realized_pnl"])
+        for trade in trades
+        if trade.get("realized_pnl") is not None
+    )
+    realized_pnl_class = (
+        "profit" if closed_trade_pnl > 0 else "loss" if closed_trade_pnl < 0 else "even"
+    )
+    if closed_trade_pnl > 0:
+        realized_pnl_display = f"+₹{closed_trade_pnl:,.2f}"
+    elif closed_trade_pnl < 0:
+        realized_pnl_display = f"-₹{abs(closed_trade_pnl):,.2f}"
+    else:
+        realized_pnl_display = "₹0.00"
+    trade_rows = "".join(_render_tradebook_row(trade) for trade in trades)
+    empty_state = (
+        "<div class='empty-state'><strong>No trades recorded yet</strong>"
+        "<span>Your journal is ready. Save a setup above to add your first trade.</span>"
+        "</div>"
+    )
+    return HTMLResponse(
+        f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#101b2d">
+<title>Tradebook | Stock Scanner</title>
+<style>
+:root {{ color-scheme:light; --ink:#17243a; --muted:#758198; --line:#e7ebf1;
+  --accent:#6558e8; --mint:#c5f36b; --paper:#f4f6fb; }}
+* {{ box-sizing:border-box; }}
+{SITE_NAV_CSS}
+body {{ margin:0; background:var(--paper); color:var(--ink);
+  font:15px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }}
+a {{ color:inherit; }}
+.trade-shell {{ width:100%; max-width:1920px; margin:auto;
+  padding:30px clamp(16px,3vw,44px) 60px; }}
+.trade-topbar {{ display:flex; justify-content:space-between; align-items:center;
+  gap:16px; }}
+.trade-brand {{ display:flex; align-items:center; gap:11px; font-size:13px;
+  font-weight:800; letter-spacing:.3px; }}
+.brand-mark {{ width:36px; height:36px; display:grid; place-items:center;
+  border-radius:11px; background:var(--ink); color:var(--mint); font-weight:900; }}
+.back-link {{ color:#5f58c2; font-size:12px; font-weight:750; text-decoration:none; }}
+.trade-hero {{ display:flex; justify-content:space-between; align-items:flex-end;
+  gap:24px; margin:24px 0 18px; padding:32px clamp(22px,4vw,40px); border-radius:20px;
+  color:white; background:radial-gradient(ellipse at 87% 14%,#414b82 0,transparent 38%),#101b2d;
+  box-shadow:0 16px 38px #1926441f; }}
+.eyebrow {{ color:#b3bad0; font-size:10px; font-weight:800; letter-spacing:1.5px; }}
+h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
+  letter-spacing:-1.3px; }}
+.trade-hero p {{ max-width:760px; margin:0; color:#c5ccdd; }}
+.hero-note {{ margin-top:9px !important; color:#aab4ca !important; font-size:12px; }}
+.hero-stat {{ min-width:155px; padding:15px 20px; border:1px solid #ffffff24;
+  border-radius:13px; background:#ffffff0b; text-align:center; }}
+.hero-stat strong {{ display:block; color:var(--mint); font-size:27px; line-height:1.1; }}
+.hero-stat span {{ color:#c5ccdd; font-size:11px; }}
+.form-card {{ padding:22px; border:1px solid var(--line); border-radius:17px;
+  background:white; box-shadow:0 6px 20px #25334b09; }}
+.section-heading {{ display:flex; justify-content:space-between; align-items:baseline;
+  gap:12px; margin-bottom:16px; }}
+.section-heading h2 {{ margin:0; font-size:18px; letter-spacing:-.3px; }}
+.section-heading p {{ margin:3px 0 0; color:var(--muted); font-size:12px; }}
+.section-kicker {{ color:#7e87a0; font-size:10px; font-weight:800; letter-spacing:.9px; }}
+.trade-form {{ display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:13px; }}
+.field {{ display:flex; flex-direction:column; gap:5px; min-width:0; }}
+.field label {{ color:#526078; font-size:11px; font-weight:750; }}
+.field input,.field textarea {{ width:100%; min-height:42px; padding:9px 11px; border:1px solid #dfe4ed;
+  border-radius:9px; outline:none; color:var(--ink); background:#fcfdff; font:inherit;
+  font-size:13px; }}
+.field textarea {{ min-height:105px; resize:vertical; line-height:1.5; }}
+.field input:focus,.field textarea:focus {{ border-color:#9289ed; box-shadow:0 0 0 3px #7569ed1c; }}
+.field small {{ color:#8992a6; font-size:10px; }}
+.field-wide {{ grid-column:span 2; }}
+.file-input {{ padding:6px !important; }}
+.form-actions {{ display:flex; align-items:center; gap:12px; grid-column:1/-1;
+  margin-top:3px; }}
+.save-button {{ min-height:42px; padding:0 18px; border:0; border-radius:9px;
+  color:#18243a; background:var(--mint); font:inherit; font-size:12px;
+  font-weight:850; cursor:pointer; }}
+.save-button:hover {{ background:#b9ea59; }}
+.save-button:disabled {{ cursor:wait; opacity:.65; }}
+.form-status {{ color:#32734a; font-size:12px; }}
+.form-status.error {{ color:#b33d45; }}
+.journal-section {{ margin-top:24px; }}
+.journal-heading {{ display:flex; justify-content:space-between; align-items:flex-end;
+  gap:14px; margin-bottom:12px; }}
+.journal-heading h2 {{ margin:0; font-size:19px; }}
+.journal-heading p {{ margin:4px 0 0; color:var(--muted); font-size:12px; }}
+.record-count {{ padding:5px 9px; border-radius:999px; color:#5148b5;
+  background:#f0efff; font-size:10px; font-weight:800; white-space:nowrap; }}
+.trade-list {{ display:grid; gap:13px; }}
+.trade-card {{ min-width:0; padding:18px 20px; border:1px solid #dce2ed;
+  border-radius:16px; background:#e9edf4; box-shadow:0 6px 20px #25334b12; }}
+.trade-list>.trade-card:nth-child(even) {{ border-color:#d4deeb; background:#e1e8f2; }}
+.trade-card-header {{ display:flex; justify-content:space-between; align-items:center;
+  gap:18px; padding-bottom:14px; border-bottom:1px solid #edf0f5; }}
+.trade-identity {{ display:flex; align-items:center; flex-wrap:wrap; gap:14px; min-width:0; }}
+.trade-symbol {{ color:#25334b; font:750 14px ui-monospace,SFMono-Regular,Menlo,monospace; }}
+.trade-symbol-link {{ color:inherit; text-decoration:none; }}
+.trade-symbol-link:hover {{ color:#5549cb; text-decoration:underline; }}
+.trade-symbol .copy-symbol-button {{ vertical-align:middle; }}
+.trade-symbol .copy-symbol-status {{ color:#237a46; }}
+.trade-card-tools {{ display:flex; align-items:center; gap:13px; flex:none; }}
+.screenshot-link {{ display:flex; align-items:center; gap:8px; color:#5f58c2;
+  font-size:10px; font-weight:750; text-decoration:none; }}
+.screenshot-link img {{ width:68px; height:45px; object-fit:cover;
+  border:1px solid #dce2ed; border-radius:7px; background:#f4f6fb; }}
+.screenshot-link:hover img {{ border-color:#9289ed; }}
+.trade-card-phases {{ display:grid; grid-template-columns:minmax(0,1.08fr) minmax(0,.92fr);
+  gap:13px; margin-top:13px; align-items:stretch; }}
+.trade-phase {{ min-width:0; padding:15px; border:1px solid #d3e0f3;
+  border-radius:12px; background:#edf4ff; }}
+.outcome-phase {{ border-color:#d0e6d7; background:#edf8f0; }}
+.phase-heading {{ display:flex; align-items:center; gap:9px; margin-bottom:8px; }}
+.phase-heading h3 {{ margin:0; color:#293750; font-size:14px; font-weight:850; }}
+.phase-heading span {{ color:#8992a6; font-size:9px; font-weight:850; letter-spacing:1px; }}
+.trade-metrics-grid {{ display:grid; gap:8px; }}
+.plan-grid,.result-grid {{ grid-template-columns:repeat(2,minmax(0,1fr)); }}
+.trade-metric {{ min-width:0; padding:12px 13px; border:1px solid #edf0f5;
+  border-radius:9px; background:white; }}
+.trade-metric>span {{ display:block; margin-bottom:4px; color:#7c879c;
+  font-size:10px; font-weight:750; }}
+.trade-metric>strong {{ display:block; overflow-wrap:anywhere; color:#293750;
+  font-size:clamp(14px,1vw,17px); line-height:1.3; }}
+.trade-metric .rr-pill {{ display:inline-flex; font-size:10px; }}
+.trade-notes-grid {{ display:grid;
+  grid-template-columns:minmax(0,1.08fr) minmax(0,.92fr); gap:13px; margin-top:13px; }}
+.notes-panel {{ min-width:0; padding:14px; border:1px solid #dce5f1;
+  border-radius:11px; background:#f2f6fc; }}
+.notes-panel h3 {{ margin:0 0 8px; color:#293750; font-size:13px; }}
+.notes-panel p {{ margin:0; color:#34425a; font-size:13px; line-height:1.65;
+  overflow-wrap:anywhere; white-space:pre-wrap; }}
+.entry-notes-panel {{ border-color:#d3e0f3; background:#edf4ff; }}
+.exit-notes-panel {{ border-color:#d0e6d7; background:#edf8f0; }}
+.exit-notes-panel>p {{ color:#8992a6; font-style:italic; }}
+.exit-note {{ margin-top:8px; padding:10px; border:1px solid #dce9df;
+  border-radius:8px; background:#fff; }}
+.exit-note:first-of-type {{ margin-top:0; }}
+.exit-note header {{ display:flex; justify-content:space-between; gap:8px; }}
+.exit-note header strong {{ color:#34425a; font-size:11px; }}
+.exit-note header span {{ color:#738097; font-size:10px; text-align:right; }}
+.exit-note p {{ margin-top:6px; font-size:12px; }}
+.empty-note {{ color:#8992a6; font-style:italic; }}
+.trade-card-action {{ margin-top:11px; }}
+.rr-output {{ min-height:18px; color:#32734a; font-size:12px; font-weight:800; }}
+.rr-output.invalid {{ color:#b33d45; }}
+.rr-pill {{ display:inline-block; padding:4px 8px; border:1px solid #d9e8d8;
+  border-radius:999px; color:#32734a; background:#f1faf4; font-weight:800; }}
+.trade-status {{ display:inline-block; padding:5px 8px; border-radius:999px;
+  font-size:9px; font-weight:850; letter-spacing:.4px; white-space:nowrap; }}
+.trade-status.open {{ color:#735419; background:#fff5da; }}
+.trade-status.partial {{ color:#8a5511; background:#ffedd1; }}
+.trade-status.closed {{ color:#32734a; background:#e9f7ed; }}
+.trade-metric .realized-pnl,.trade-metric .realized-return {{ font-weight:850; }}
+.profit {{ color:#287545 !important; }}
+.loss {{ color:#b33d45 !important; }}
+.even {{ color:#65728a !important; }}
+.hero-stat strong.profit {{ color:#a0e9b5 !important; }}
+.hero-stat strong.loss {{ color:#ffb0b0 !important; }}
+.hero-stat strong.even {{ color:var(--mint) !important; }}
+.plan-result {{ color:#5f58c2 !important; font-size:10px !important; }}
+.close-trade-details {{ min-width:105px; }}
+.close-trade-details summary {{ padding:6px 8px; border:1px solid #d8d4f7;
+  border-radius:7px; color:#5148b5; background:#f8f7ff; cursor:pointer;
+  font-size:10px; font-weight:800; list-style:none; text-align:center; }}
+.close-trade-details summary::-webkit-details-marker {{ display:none; }}
+.trade-exit-form {{ display:grid; grid-template-columns:repeat(2,minmax(120px,1fr));
+  gap:8px; width:min(100%,760px); margin-top:8px; padding:11px;
+  border:1px solid #e3e6ef; border-radius:10px; background:white;
+  box-shadow:0 6px 18px #25334b12; }}
+.trade-exit-form label {{ display:grid; gap:4px; color:#526078;
+  font-size:9px; font-weight:750; }}
+.trade-exit-form input,.trade-exit-form textarea {{ width:100%; min-height:34px; padding:6px 7px;
+  border:1px solid #dfe4ed; border-radius:7px; font:inherit; font-size:11px; }}
+.trade-exit-form textarea {{ resize:vertical; line-height:1.5; }}
+.trade-exit-form .exit-notes-field {{ grid-column:1/-1; }}
+.close-save-button {{ min-height:34px; border:0; border-radius:7px;
+  color:#18243a; background:var(--mint); font:inherit; font-size:10px;
+  font-weight:850; cursor:pointer; }}
+.close-status {{ grid-column:1/-1; color:#32734a; font-size:10px; }}
+.close-status.error {{ color:#b33d45; }}
+.close-save-button:disabled {{ cursor:wait; opacity:.65; }}
+.empty-state {{ display:flex; flex-direction:column; align-items:center; gap:5px;
+  padding:35px; border:1px dashed #d9deea; border-radius:13px; color:#8992a6;
+  background:white; text-align:center; }}
+.empty-state strong {{ color:#39465f; font-size:14px; }}
+.trade-footer {{ margin-top:14px; color:#8b95a8; font-size:10px; }}
+@media(max-width:850px) {{ .trade-form {{ grid-template-columns:repeat(2,minmax(0,1fr)); }} }}
+@media(max-width:1100px) {{
+  .trade-card-phases,.trade-notes-grid {{ grid-template-columns:1fr; }}
+  .plan-grid,.result-grid {{ grid-template-columns:repeat(4,minmax(0,1fr)); }}
+}}
+@media(max-width:600px) {{
+  .trade-shell {{ padding:19px 13px 40px; }}
+  .trade-topbar {{ align-items:flex-start; }}
+  .trade-hero {{ align-items:flex-start; flex-direction:column; padding:23px 20px; }}
+  .hero-stat {{ width:100%; text-align:left; }}
+  .form-card {{ padding:16px 13px; }}
+  .trade-form {{ grid-template-columns:1fr; }}
+  .field-wide {{ grid-column:auto; }}
+  .form-actions {{ align-items:flex-start; flex-direction:column; }}
+  .save-button {{ width:100%; }}
+  .journal-heading {{ align-items:flex-start; flex-direction:column; }}
+  .trade-card {{ padding:14px 12px; }}
+  .trade-card-header {{ align-items:flex-start; flex-direction:column; gap:10px; }}
+  .trade-card-tools {{ width:100%; justify-content:space-between; }}
+  .trade-identity {{ align-items:flex-start; flex-direction:column; gap:8px; }}
+  .plan-grid,.result-grid {{ grid-template-columns:repeat(2,minmax(0,1fr)); }}
+  .trade-phase,.notes-panel {{ padding:11px; }}
+  .trade-notes-grid {{ grid-template-columns:1fr; }}
+  .trade-exit-form {{ width:100%; }}
+}}
+{SYMBOL_COPY_CSS}
+</style></head>
+<body><main class="trade-shell">
+{_render_primary_navigation("tradebook")}
+<section class="trade-hero"><div><span class="eyebrow">PLAN IT. RECORD IT. REVIEW IT.</span>
+<h1>Your trade journal</h1>
+<p>Capture the setup and your TradingView chart before you place a trade.
+Every record is saved in your local ticker master workbook.</p>
+<p class="hero-note">This is a planning and bookkeeping tool; it does not place orders.</p>
+</div><div class="hero-stat"><strong>{len(trades):,}</strong><span>saved trade records</span>
+<strong style="margin-top:11px">₹{planned_capital:,.0f}</strong>
+<span>total planned capital</span><strong style="margin-top:11px"
+class="{realized_pnl_class}">{realized_pnl_display}</strong>
+<span>realized P&amp;L · pre-fees</span></div></section>
+<section class="form-card" aria-labelledby="new-trade-heading">
+<div class="section-heading"><div><h2 id="new-trade-heading">Record a trade setup</h2>
+<p>Required details are saved to the Tradebook worksheet.</p></div>
+<span class="section-kicker">NEW ENTRY</span></div>
+<form id="trade-form" class="trade-form">
+<div class="field"><label for="symbol">Stock symbol</label>
+<input id="symbol" name="symbol" maxlength="40" placeholder="e.g. RELIANCE" required></div>
+<div class="field"><label for="buy-price">Planned buy price (₹)</label>
+<input id="buy-price" name="buy_price" type="number" min="0.01" step="0.01"
+placeholder="0.00" required></div>
+<div class="field"><label for="target-price">Target price (₹)</label>
+<input id="target-price" name="target_price" type="number" min="0.01" step="0.01"
+placeholder="0.00" required></div>
+<div class="field"><label for="sector">Sector</label>
+<input id="sector" name="sector" maxlength="120" placeholder="e.g. Energy" required></div>
+<div class="field"><label for="industry">Industry</label>
+<input id="industry" name="industry" maxlength="120" placeholder="e.g. Oil &amp; Gas"
+required></div>
+<div class="field"><label for="stop-loss">Stop loss (₹)</label>
+<input id="stop-loss" name="stop_loss" type="number" min="0.01" step="0.01"
+placeholder="0.00" required></div>
+<div class="field"><label for="risk-reward-display">Risk : reward</label>
+<output id="risk-reward-display" class="rr-output">Enter buy, stop and target.</output>
+<small>Calculated as (target − buy) ÷ (buy − stop loss).</small></div>
+<div class="field"><label for="investment-amount">Planned investment (₹)</label>
+<input id="investment-amount" name="investment_amount" type="number" min="0.01"
+step="0.01" placeholder="Amount to deploy" required></div>
+<div class="field"><label for="buy-date">Buy date</label>
+<input id="buy-date" name="buy_date" type="date" value="{date.today().isoformat()}"
+required></div>
+<div class="field field-wide"><label for="screenshot">TradingView screenshot</label>
+<input id="screenshot" name="screenshot" class="file-input" type="file"
+accept="image/png,image/jpeg,image/webp" required>
+<small>PNG, JPEG or WebP; maximum 8 MB. Saved locally in tradebook_images/.</small></div>
+<div class="field field-wide"><label for="notes">Entry notes</label>
+<textarea id="notes" name="notes" maxlength="4000"
+placeholder="Write your reasons for the trade and any relevant market context."></textarea>
+<small>Optional · maximum 4,000 characters.</small></div>
+<div class="form-actions"><button class="save-button" type="submit">Save trade setup</button>
+<span id="form-status" class="form-status" aria-live="polite"></span></div>
+</form></section>
+<section class="journal-section" aria-labelledby="trade-records-heading">
+<header class="journal-heading"><div><h2 id="trade-records-heading">Trade journal</h2>
+<p>{open_trade_count} open positions · add multiple exit fills for partial sells.
+Remaining shares and cumulative P&amp;L update automatically; a position closes when
+all shares are sold.</p></div>
+<span class="record-count">{len(trades)} RECORD{'S' if len(trades) != 1 else ''}</span>
+</header><div class="trade-list">{trade_rows or empty_state}</div></section>
+<footer class="trade-footer">Each exit fill is compared with the planned target and stop;
+the journal does not track the price path between fills. Realized P&amp;L excludes
+brokerage, taxes, and other fees. Keep a backup of the Tradebook worksheet and
+tradebook_images folder together.</footer>
+</main>
+<script>
+const tradeForm = document.getElementById("trade-form");
+const formStatus = document.getElementById("form-status");
+const saveButton = tradeForm.querySelector(".save-button");
+const buyPriceInput = document.getElementById("buy-price");
+const targetPriceInput = document.getElementById("target-price");
+const stopLossInput = document.getElementById("stop-loss");
+const riskRewardOutput = document.getElementById("risk-reward-display");
+const updateRiskReward = () => {{
+  const buyPrice = Number(buyPriceInput.value);
+  const targetPrice = Number(targetPriceInput.value);
+  const stopLoss = Number(stopLossInput.value);
+  riskRewardOutput.classList.remove("invalid");
+  if (!buyPrice || !targetPrice || !stopLoss) {{
+    riskRewardOutput.textContent = "Enter buy, stop and target.";
+    return;
+  }}
+  if (!(stopLoss < buyPrice && buyPrice < targetPrice)) {{
+    riskRewardOutput.textContent = "For a long trade: stop < buy < target.";
+    riskRewardOutput.classList.add("invalid");
+    return;
+  }}
+  const rewardMultiple = (targetPrice - buyPrice) / (buyPrice - stopLoss);
+  riskRewardOutput.textContent = Number.isFinite(rewardMultiple)
+    ? `1 : ${{rewardMultiple.toFixed(2)}}`
+    : "R:R cannot be calculated.";
+}};
+[buyPriceInput, targetPriceInput, stopLossInput].forEach(input => {{
+  input.addEventListener("input", updateRiskReward);
+}});
+const imageToBase64 = file => new Promise((resolve, reject) => {{
+  const reader = new FileReader();
+  reader.onload = () => resolve(String(reader.result).split(",", 2)[1]);
+  reader.onerror = () => reject(new Error("Could not read the screenshot file."));
+  reader.readAsDataURL(file);
+}});
+for (const form of document.querySelectorAll(".trade-exit-form")) {{
+  form.addEventListener("submit", async event => {{
+    event.preventDefault();
+    const status = form.querySelector(".close-status");
+    const button = form.querySelector(".close-save-button");
+    status.classList.remove("error");
+    status.textContent = "Saving exit fill...";
+    button.disabled = true;
+    try {{
+      const actualBuyField = form.elements.namedItem("actual_buy_price");
+      const positionQuantityField = form.elements.namedItem("position_quantity");
+      const payload = {{
+        actual_buy_price: actualBuyField ? Number(actualBuyField.value) : null,
+        position_quantity: positionQuantityField
+          ? Number(positionQuantityField.value)
+          : null,
+        exit_quantity: Number(form.elements.exit_quantity.value),
+        exit_price: Number(form.elements.exit_price.value),
+        exit_date: form.elements.exit_date.value,
+        notes: form.elements.notes.value
+      }};
+      const response = await fetch(
+        `/api/tradebook/${{encodeURIComponent(form.dataset.tradeId)}}/exits`,
+        {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify(payload)
+        }}
+      );
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || "Could not save this exit fill.");
+      window.location.reload();
+    }} catch (error) {{
+      status.textContent = error.message || "Could not save this exit fill.";
+      status.classList.add("error");
+      button.disabled = false;
+    }}
+  }});
+}}
+tradeForm.addEventListener("submit", async event => {{
+  event.preventDefault();
+  formStatus.classList.remove("error");
+  const screenshot = document.getElementById("screenshot").files[0];
+  if (!screenshot || screenshot.size > 8 * 1024 * 1024) {{
+    formStatus.textContent = "Choose a screenshot no larger than 8 MB.";
+    formStatus.classList.add("error");
+    return;
+  }}
+  formStatus.textContent = "Saving trade setup and screenshot...";
+  saveButton.disabled = true;
+  try {{
+    const payload = {{
+      symbol: document.getElementById("symbol").value,
+      buy_price: Number(buyPriceInput.value),
+      target_price: Number(targetPriceInput.value),
+      sector: document.getElementById("sector").value,
+      industry: document.getElementById("industry").value,
+      stop_loss: Number(stopLossInput.value),
+      investment_amount: Number(document.getElementById("investment-amount").value),
+      buy_date: document.getElementById("buy-date").value,
+      notes: document.getElementById("notes").value,
+      screenshot_base64: await imageToBase64(screenshot)
+    }};
+    const response = await fetch("/api/tradebook", {{
+      method: "POST",
+      headers: {{ "Content-Type": "application/json" }},
+      body: JSON.stringify(payload)
+    }});
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.detail || "Could not save this trade.");
+    window.location.reload();
+  }} catch (error) {{
+    formStatus.textContent = error.message || "Could not save this trade.";
+    formStatus.classList.add("error");
+    saveButton.disabled = false;
+  }}
+}});
+</script>{SYMBOL_COPY_SCRIPT}</body></html>"""
+    )
+
+
+@app.post("/api/tradebook")
+def create_tradebook_record(trade: TradeRecordCreate) -> dict[str, Any]:
+    """Validate and persist one tradebook entry and its screenshot."""
+    try:
+        return save_trade_record(trade)
+    except TradeRecordValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Could not save the tradebook entry: {exc}"
+        ) from exc
+
+
+@app.post("/api/tradebook/{trade_id}/exits")
+def add_tradebook_exit(
+    trade_id: str, exit_record: TradeExitCreate
+) -> dict[str, Any]:
+    """Save one exit fill and return the updated position outcome."""
+    try:
+        return record_trade_exit(trade_id, exit_record)
+    except TradeRecordNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except TradeRecordAlreadyClosedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except TradeRecordValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Could not save the exit fill: {exc}"
+        ) from exc
+
+
+@app.get("/tradebook-images/{filename}")
+def tradebook_image(filename: str) -> FileResponse:
+    """Serve a locally saved trade screenshot without accepting arbitrary paths."""
+    if Path(filename).name != filename or Path(filename).suffix not in {
+        ".png",
+        ".jpg",
+        ".webp",
+    }:
+        raise HTTPException(status_code=404, detail="Screenshot not found.")
+    image_path = (TRADEBOOK_IMAGES_PATH / filename).resolve()
+    if image_path.parent != TRADEBOOK_IMAGES_PATH.resolve() or not image_path.is_file():
+        raise HTTPException(status_code=404, detail="Screenshot not found.")
+    return FileResponse(image_path)
 
 
 @app.post("/api/stock-notes")
@@ -1473,6 +3155,7 @@ def invested_stocks() -> HTMLResponse:
 :root {{ color-scheme:light; --ink:#17243a; --muted:#758198; --line:#e7ebf1;
   --accent:#6558e8; --mint:#c5f36b; --paper:#f4f6fb; }}
 * {{ box-sizing:border-box; }}
+{SITE_NAV_CSS}
 body {{ margin:0; background:var(--paper); color:var(--ink);
   font:15px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }}
 a {{ color:inherit; }}
@@ -1554,9 +3237,7 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
 {SYMBOL_COPY_CSS}
 </style></head>
 <body><main class="invest-shell">
-<header class="invest-topbar"><div class="invest-brand"><span class="brand-mark">S</span>
-STOCK SCANNER <span style="color:#9099ab">/ INVESTED STOCKS</span></div>
-<a class="invest-back" href="/">← Back to dashboard</a></header>
+{_render_primary_navigation("shortlist")}
 <section class="invest-hero"><div><span class="invest-eyebrow">YOUR SELECTED STOCKS</span>
 <h1>Invested stocks</h1>
 <p>One place to review your selected stocks across sectors, update notes, or remove an investment.</p>
@@ -1673,6 +3354,7 @@ def weekly_sector_rankings() -> HTMLResponse:
 :root {{ color-scheme:light; --ink:#17243a; --muted:#758198; --line:#e7ebf1;
   --accent:#6558e8; --mint:#c5f36b; --paper:#f4f6fb; }}
 * {{ box-sizing:border-box; }}
+{SITE_NAV_CSS}
 html {{ scroll-behavior:smooth; }}
 body {{ margin:0; background:var(--paper); color:var(--ink);
   font:15px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }}
@@ -1815,9 +3497,7 @@ h1 {{ margin:6px 0 8px; font-size:clamp(27px,4vw,38px); line-height:1.15;
 }}
 </style></head>
 <body><main class="weekly-shell">
-<header class="weekly-topbar"><div class="weekly-brand"><span class="brand-mark">S</span>
-STOCK SCANNER <span style="color:#9099ab">/ WEEKLY RANKINGS</span></div>
-<a class="weekly-back" href="/">← Monthly dashboard</a></header>
+{_render_primary_navigation("weekly")}
 <section class="weekly-hero"><span class="weekly-eyebrow">WEEK-BY-WEEK SECTOR ACTIVITY</span>
 <h1>Weekly Sector Rankings</h1>
 <p>See which sectors led each week, and how the rankings shifted over time.</p>
@@ -1987,6 +3667,7 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
 :root {{ color-scheme:light; --ink:#17243a; --muted:#758198; --line:#e7ebf1;
   --mint:#c5f36b; }}
 * {{ box-sizing:border-box; }}
+{SITE_NAV_CSS}
 body {{ margin:0; background:#f4f6fb; color:var(--ink);
   font:15px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }}
 .detail-shell {{ width:100%; max-width:1680px; margin:auto;
@@ -2114,7 +3795,7 @@ h1 {{ margin:6px 0 4px; font-size:clamp(28px,5vw,42px); line-height:1.15;
 {SYMBOL_COPY_CSS}
 </style></head>
 <body><main class="detail-shell">
-<a class="detail-back" href="/">← Back to sector dashboard</a>
+{_render_primary_navigation("dashboard")}
 <header class="detail-hero"><div><span class="eyebrow">MONTHLY SECTOR STOCKS</span>
 <h1>{escaped_sector}</h1>
 <p>Stocks selected in {escaped_month}</p></div>

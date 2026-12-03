@@ -30,6 +30,10 @@ not run or display EMA, RSI, or other scanner calculations.
 
 ## Sector status dashboard
 
+The sticky top navigation provides links to the Dashboard, Portfolio, Shortlist,
+Weekly Rankings, and Tradebook from every dashboard page; the current section is
+highlighted.
+
 The sector dashboard reads
 `chartink_csv/Backtest Final-Stock-Selection-Screen.csv` and ranks sectors by
 distinct symbols in each of the latest three calendar months available in that
@@ -62,6 +66,33 @@ The dashboard's **Invested Stocks** page lists every active investment with its
 latest classified sector and market cap from the scan CSV. Notes can be edited
 there, and unchecking **Invested** removes the stock from the list and the
 `Invested Stocks` worksheet.
+
+## Tradebook
+
+Open **Tradebook** from the sector dashboard to record a planned or completed
+trade. Each entry stores the symbol, buy price, sector, industry, stop loss,
+risk/reward, planned investment amount, buy date, and a TradingView screenshot.
+For long trades, enter a target price and the page calculates R:R as
+`(target - buy price) / (buy price - stop loss)`; the stop must be below the
+buy price and the target above it. Entries are saved newest-first in the
+`Tradebook` worksheet of
+`masterdata_excels/ticker-master-data.xlsx`; PNG, JPEG, and WebP screenshots
+(up to 8 MB each) are stored in the `tradebook_images` folder beside the
+application. For the first exit, record the actual average buy price, total
+shares bought, and the shares sold in that fill. Use **Add another exit** for
+each later partial sale; the journal tracks shares remaining and cumulative
+realized P&amp;L, and marks the position closed when all shares are sold. Each
+fill, its plan comparison, and its optional note are stored in the
+`Tradebook Exits` worksheet. Existing single-exit records are migrated to that
+ledger. P&amp;L excludes brokerage, taxes, and other fees. Entry notes and the
+notes for each exit appear side by side. Back up the workbook and image folder
+together. The page records trades but does not place orders.
+
+Keep the existing sector-specific stock worksheets as they are. The dashboard
+uses them as its stock and industry reference, while notes, ignored symbols,
+investments, and trade history each have their own worksheet. Combining the
+sector worksheets is unnecessary for the tradebook and would require changing
+those existing lookups.
 
 The main dashboard links to **Weekly Sector Rankings**, which ranks every
 classified sector by distinct stocks for each populated week in those same

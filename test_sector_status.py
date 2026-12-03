@@ -7,6 +7,7 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock, patch
 
 from fastapi import HTTPException
@@ -21,7 +22,16 @@ from zerodha_sell import get_kite_client
 from symbol_copy import render_copy_button
 
 from sector_status import (
+    TRADEBOOK_BASE_HEADERS,
+    TRADEBOOK_CORE_HEADERS,
+    TRADEBOOK_EXITS_HEADERS,
+    TRADEBOOK_EXITS_SHEET_NAME,
+    TRADEBOOK_HEADERS,
+    TRADEBOOK_LEGACY_HEADERS,
+    TRADEBOOK_SHEET_NAME,
+    _ensure_tradebook_sheet,
     _render_month,
+    _render_primary_navigation,
     _render_weekly_top_five_chart,
     app,
     build_sector_summary,
@@ -33,6 +43,9 @@ from sector_status import (
     load_stock_ignores,
     load_stock_investments,
     load_stock_notes,
+    load_tradebook,
+    record_trade_exit,
+    save_trade_record,
     save_stock_ignore,
     save_stock_investment,
     save_stock_note,
@@ -40,12 +53,37 @@ from sector_status import (
     StockIgnoreUpdate,
     StockInvestUpdate,
     StockNoteUpdate,
+    TradeRecordAlreadyClosedError,
+    TradeExitCreate,
+    TradeRecordCreate,
+    TradeRecordValidationError,
+    create_tradebook_record,
+    tradebook_page,
     update_stock_ignore,
     update_stock_investment,
     update_stock_note,
     weekly_sector_rankings,
     zerodha_portfolio,
 )
+
+
+class PrimaryNavigationTests(unittest.TestCase):
+    def test_shared_navigation_lists_pages_and_marks_the_current_page(self) -> None:
+        navigation = _render_primary_navigation("tradebook", include_refresh=True)
+
+        self.assertIn('aria-label="Primary navigation"', navigation)
+        self.assertIn('href="/">Dashboard</a>', navigation)
+        self.assertIn('href="/zerodha-portfolio">Portfolio</a>', navigation)
+        self.assertIn('href="/short-listed-stocks">Shortlist</a>', navigation)
+        self.assertIn(
+            'href="/weekly-sector-rankings">Weekly Rankings</a>', navigation
+        )
+        self.assertIn(
+            'href="/tradebook" aria-current=\'page\'>Tradebook</a>', navigation
+        )
+        self.assertIn(
+            'href="/" title="Reload dashboard data">Refresh data</a>', navigation
+        )
 
 
 class BuildSectorSummaryTests(unittest.TestCase):
@@ -200,6 +238,7 @@ class BuildSectorSummaryTests(unittest.TestCase):
             weekly_page = weekly_sector_rankings()
         self.assertIn('href="/weekly-sector-rankings"', home_page.body.decode())
         self.assertIn('href="/short-listed-stocks"', home_page.body.decode())
+        self.assertIn('href="/tradebook"', home_page.body.decode())
         self.assertIn('href="/zerodha-portfolio"', home_page.body.decode())
         self.assertNotIn("127.0.0.1:8000", home_page.body.decode())
 
@@ -784,6 +823,471 @@ class StockNotePersistenceTests(unittest.TestCase):
         self.assertFalse(restored["ignored"])
         self.assertEqual(load_stock_ignores(self.workbook_path), set())
         self.assertEqual(load_stock_investments(self.workbook_path), set())
+
+
+class TradebookTests(unittest.TestCase):
+    SCREENSHOT_BASE64 = (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADUlEQVR4nGP4z8AAA"
+        "AMBAQDJ/pLvAAAAAElFTkSuQmCC"
+    )
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+        self.workbook_path = self.root / "ticker-master-data.xlsx"
+        self.images_path = self.root / "tradebook_images"
+        workbook = Workbook()
+        workbook.active.title = "Technology"
+        workbook.active.append(["Symbol", "Industry"])
+        workbook.active.append(["AAA", "Software"])
+        workbook.save(self.workbook_path)
+        workbook.close()
+
+    def tearDown(self) -> None:
+        self.temp_dir.cleanup()
+
+    def make_trade(self, **overrides: Any) -> TradeRecordCreate:
+        values: dict[str, Any] = {
+            "symbol": " aaa ",
+            "buy_price": 100.5,
+            "target_price": 113.5,
+            "sector": "Technology",
+            "industry": "Software",
+            "stop_loss": 94.0,
+            "investment_amount": 25000.0,
+            "buy_date": "2026-12-03",
+            "notes": "Breakout above resistance; strong sector momentum",
+            "screenshot_base64": self.SCREENSHOT_BASE64,
+        }
+        values.update(overrides)
+        return TradeRecordCreate(**values)
+
+    def test_saves_trade_and_screenshot_without_changing_sector_sheets(self) -> None:
+        with (
+            patch("sector_status.MASTERDATA_PATH", self.workbook_path),
+            patch("sector_status.TRADEBOOK_IMAGES_PATH", self.images_path),
+        ):
+            saved = create_tradebook_record(self.make_trade())
+
+        self.assertEqual(saved["symbol"], "AAA")
+        self.assertTrue((self.images_path / saved["screenshot"]).is_file())
+        saved_trades = load_tradebook(self.workbook_path)
+        self.assertEqual(saved_trades[0]["trade_id"], saved["trade_id"])
+        self.assertEqual(saved_trades[0]["risk_reward_ratio"], 2)
+        self.assertEqual(saved_trades[0]["target_price"], 113.5)
+        self.assertEqual(
+            saved_trades[0]["notes"],
+            "Breakout above resistance; strong sector momentum",
+        )
+
+        workbook = load_workbook(self.workbook_path)
+        self.assertIn(TRADEBOOK_SHEET_NAME, workbook.sheetnames)
+        self.assertEqual(workbook["Technology"]["A2"].value, "AAA")
+        self.assertEqual(workbook[TRADEBOOK_SHEET_NAME]["B2"].value, "AAA")
+        self.assertEqual(workbook[TRADEBOOK_SHEET_NAME]["L2"].value, 113.5)
+        self.assertEqual(
+            workbook[TRADEBOOK_SHEET_NAME]["T2"].value,
+            "Breakout above resistance; strong sector momentum",
+        )
+        self.assertEqual(
+            workbook[TRADEBOOK_SHEET_NAME]["J2"].hyperlink.target,
+            f"../tradebook_images/{saved['screenshot']}",
+        )
+        workbook.close()
+
+    def test_rejects_non_image_screenshot_before_creating_a_record(self) -> None:
+        with self.assertRaises(TradeRecordValidationError):
+            save_trade_record(
+                self.make_trade(screenshot_base64="bm90IGFuIGltYWdl"),
+                self.workbook_path,
+                self.images_path,
+            )
+        self.assertFalse(self.images_path.exists())
+        self.assertEqual(load_tradebook(self.workbook_path), [])
+
+    def test_long_setup_requires_stop_buy_target_order(self) -> None:
+        with self.assertRaises(TradeRecordValidationError):
+            save_trade_record(
+                self.make_trade(target_price=98),
+                self.workbook_path,
+                self.images_path,
+            )
+        self.assertFalse(self.images_path.exists())
+
+    def test_existing_tradebook_records_get_a_derived_target_price(self) -> None:
+        workbook = load_workbook(self.workbook_path)
+        worksheet = workbook.create_sheet(TRADEBOOK_SHEET_NAME)
+        worksheet.append(TRADEBOOK_BASE_HEADERS)
+        worksheet.append(
+            [
+                "existing-trade",
+                "OLD",
+                123,
+                "Technology",
+                "Software",
+                110,
+                2,
+                2000,
+                "2026-12-03",
+                "existing.png",
+                "2026-12-03T10:00:00+03:00",
+            ]
+        )
+        _ensure_tradebook_sheet(workbook)
+        workbook.save(self.workbook_path)
+        workbook.close()
+
+        trade = load_tradebook(self.workbook_path)[0]
+        self.assertEqual(trade["symbol"], "OLD")
+        self.assertEqual(trade["risk_reward_ratio"], 2)
+        self.assertEqual(trade["target_price"], 149)
+
+    def test_existing_core_tradebook_schema_appends_notes_column(self) -> None:
+        workbook = load_workbook(self.workbook_path)
+        worksheet = workbook.create_sheet(TRADEBOOK_SHEET_NAME)
+        worksheet.append(TRADEBOOK_CORE_HEADERS)
+        existing_values = [
+            "existing-trade",
+            "OLD",
+            123,
+            "Technology",
+            "Software",
+            110,
+            2,
+            2000,
+            "2026-12-03",
+            "existing.png",
+            "2026-12-03T10:00:00+03:00",
+            149,
+            123,
+            10,
+            130,
+            "2026-12-10",
+            30,
+            5.69,
+            "At or above target",
+        ]
+        worksheet.append(existing_values)
+
+        _ensure_tradebook_sheet(workbook)
+        workbook.save(self.workbook_path)
+        workbook.close()
+
+        migrated_workbook = load_workbook(self.workbook_path)
+        migrated_sheet = migrated_workbook[TRADEBOOK_SHEET_NAME]
+        self.assertEqual(
+            [cell.value for cell in migrated_sheet[1]], TRADEBOOK_HEADERS
+        )
+        self.assertEqual(
+            [migrated_sheet.cell(row=2, column=column).value for column in range(1, 20)],
+            existing_values,
+        )
+        self.assertEqual(migrated_sheet["T1"].value, "Notes")
+        migrated_workbook.close()
+        self.assertEqual(load_tradebook(self.workbook_path)[0]["notes"], "")
+
+    def test_legacy_notes_are_combined_without_losing_other_trade_data(self) -> None:
+        workbook = load_workbook(self.workbook_path)
+        worksheet = workbook.create_sheet(TRADEBOOK_SHEET_NAME)
+        worksheet.append(TRADEBOOK_LEGACY_HEADERS)
+        existing_values = [
+            "existing-trade",
+            "OLD",
+            123,
+            "Technology",
+            "Software",
+            110,
+            2,
+            2000,
+            "2026-12-03",
+            "existing.png",
+            "2026-12-03T10:00:00+03:00",
+            149,
+            123,
+            10,
+            130,
+            "2026-12-10",
+            30,
+            5.69,
+            "At or above target",
+            "Breakout above resistance",
+            "Strong sector momentum",
+        ]
+        worksheet.append(existing_values)
+
+        _ensure_tradebook_sheet(workbook)
+        workbook.save(self.workbook_path)
+        workbook.close()
+
+        migrated_workbook = load_workbook(self.workbook_path)
+        migrated_sheet = migrated_workbook[TRADEBOOK_SHEET_NAME]
+        self.assertEqual([cell.value for cell in migrated_sheet[1]], TRADEBOOK_HEADERS)
+        self.assertEqual(
+            [migrated_sheet.cell(row=2, column=column).value for column in range(1, 20)],
+            existing_values[:19],
+        )
+        self.assertEqual(
+            migrated_sheet["T2"].value,
+            "Trade thesis:\nBreakout above resistance\n\n"
+            "Market conditions:\nStrong sector momentum",
+        )
+        self.assertEqual(migrated_sheet.max_column, 20)
+        migrated_workbook.close()
+        self.assertEqual(
+            load_tradebook(self.workbook_path)[0]["notes"],
+            "Trade thesis:\nBreakout above resistance\n\n"
+            "Market conditions:\nStrong sector momentum",
+        )
+
+    def test_partial_exits_update_remaining_shares_and_cumulative_results(self) -> None:
+        with (
+            patch("sector_status.MASTERDATA_PATH", self.workbook_path),
+            patch("sector_status.TRADEBOOK_IMAGES_PATH", self.images_path),
+        ):
+            saved = create_tradebook_record(self.make_trade())
+            first_exit = record_trade_exit(
+                saved["trade_id"],
+                TradeExitCreate(
+                    actual_buy_price=101,
+                    position_quantity=10,
+                    exit_quantity=4,
+                    exit_price=110,
+                    exit_date="2026-12-10",
+                    notes="Take partial profit at resistance",
+                ),
+            )
+            partial_trade = load_tradebook(self.workbook_path)[0]
+            self.assertFalse(partial_trade["is_closed"])
+            self.assertEqual(partial_trade["exited_quantity"], 4)
+            self.assertEqual(partial_trade["remaining_quantity"], 6)
+            self.assertEqual(partial_trade["realized_pnl"], 36)
+            self.assertEqual(partial_trade["plan_result"], "Partially exited")
+            with self.assertRaises(TradeRecordValidationError):
+                record_trade_exit(
+                    saved["trade_id"],
+                    TradeExitCreate(
+                        exit_quantity=7,
+                        exit_price=115,
+                        exit_date="2026-12-11",
+                    ),
+                    self.workbook_path,
+                )
+            second_exit = record_trade_exit(
+                saved["trade_id"],
+                TradeExitCreate(
+                    exit_quantity=6,
+                    exit_price=115,
+                    exit_date="2026-12-11",
+                    notes="Target reached; exiting balance",
+                ),
+                self.workbook_path,
+            )
+            with self.assertRaises(TradeRecordAlreadyClosedError):
+                record_trade_exit(
+                    saved["trade_id"],
+                    TradeExitCreate(
+                        exit_quantity=1,
+                        exit_price=110,
+                        exit_date="2026-12-12",
+                    ),
+                    self.workbook_path,
+                )
+
+        self.assertEqual(first_exit["realized_pnl"], 36)
+        self.assertEqual(first_exit["remaining_quantity"], 6)
+        self.assertFalse(first_exit["is_closed"])
+        self.assertEqual(second_exit["realized_pnl"], 84)
+        self.assertEqual(second_exit["cumulative_realized_pnl"], 120)
+        self.assertEqual(second_exit["remaining_quantity"], 0)
+        self.assertTrue(second_exit["is_closed"])
+        self.assertEqual(second_exit["plan_result"], "At or above target")
+
+        closed_trade = load_tradebook(self.workbook_path)[0]
+        self.assertEqual(closed_trade["quantity"], 10)
+        self.assertEqual(closed_trade["exited_quantity"], 10)
+        self.assertEqual(closed_trade["remaining_quantity"], 0)
+        self.assertEqual(closed_trade["exit_price"], 113)
+        self.assertEqual(closed_trade["exit_date"], "2026-12-11")
+        self.assertEqual(closed_trade["plan_result"], "Mixed vs plan")
+        self.assertAlmostEqual(closed_trade["return_percent"], 120 / 1010 * 100)
+        self.assertEqual(len(closed_trade["exits"]), 2)
+        self.assertEqual(
+            closed_trade["exits"][0]["notes"], "Take partial profit at resistance"
+        )
+        self.assertEqual(
+            closed_trade["exits"][1]["notes"], "Target reached; exiting balance"
+        )
+        workbook = load_workbook(self.workbook_path, read_only=True, data_only=True)
+        self.assertEqual(
+            [cell.value for cell in workbook[TRADEBOOK_EXITS_SHEET_NAME][1]],
+            TRADEBOOK_EXITS_HEADERS,
+        )
+        workbook.close()
+
+    def test_legacy_closed_trade_is_migrated_into_exit_ledger(self) -> None:
+        workbook = load_workbook(self.workbook_path)
+        worksheet = workbook.create_sheet(TRADEBOOK_SHEET_NAME)
+        worksheet.append(TRADEBOOK_HEADERS)
+        worksheet.append(
+            [
+                "legacy-trade",
+                "OLD",
+                123,
+                "Technology",
+                "Software",
+                110,
+                2,
+                2000,
+                "2026-12-03",
+                "legacy.png",
+                "2026-12-03T10:00:00+03:00",
+                149,
+                123,
+                10,
+                130,
+                "2026-12-10",
+                70,
+                5.69,
+                "Between stop and target",
+                "",
+            ]
+        )
+        _ensure_tradebook_sheet(workbook)
+        workbook.save(self.workbook_path)
+        workbook.close()
+
+        new_trade = save_trade_record(
+            self.make_trade(symbol="NEW"),
+            self.workbook_path,
+            self.images_path,
+        )
+        record_trade_exit(
+            new_trade["trade_id"],
+            TradeExitCreate(
+                actual_buy_price=100,
+                position_quantity=5,
+                exit_quantity=2,
+                exit_price=93,
+                exit_date="2026-12-11",
+                notes="Exit below stop",
+            ),
+            self.workbook_path,
+        )
+
+        legacy_trade = next(
+            trade for trade in load_tradebook(self.workbook_path)
+            if trade["trade_id"] == "legacy-trade"
+        )
+        self.assertTrue(legacy_trade["is_closed"])
+        self.assertEqual(len(legacy_trade["exits"]), 1)
+        self.assertEqual(legacy_trade["exits"][0]["quantity"], 10)
+        self.assertEqual(legacy_trade["exits"][0]["exit_price"], 130)
+
+    def test_tradebook_page_shows_entry_form_and_existing_records(self) -> None:
+        trade = {
+            "trade_id": "trade-1",
+            "symbol": "AAA",
+            "buy_price": 100.5,
+            "target_price": 113.5,
+            "sector": "Technology",
+            "industry": "Software",
+            "stop_loss": 94.0,
+            "risk_reward_ratio": 2.0,
+            "investment_amount": 25000.0,
+            "buy_date": "2026-12-03",
+            "notes": "Breakout <trend>\nstrong volume; sector is outperforming",
+            "screenshot": "trade-1.png",
+            "created_at": "2026-12-03T10:00:00+03:00",
+        }
+        partial_trade = {
+            **trade,
+            "trade_id": "trade-partial",
+            "actual_buy_price": 100,
+            "quantity": 10,
+            "exited_quantity": 4,
+            "remaining_quantity": 6,
+            "exit_price": 110,
+            "exit_date": "2026-12-04",
+            "realized_pnl": 40,
+            "return_percent": 4,
+            "plan_result": "Partially exited",
+            "is_closed": False,
+            "exits": [
+                {
+                    "quantity": 4,
+                    "exit_price": 110,
+                    "exit_date": "2026-12-04",
+                    "plan_result": "Between stop and target",
+                    "notes": "Taking partial profit <near resistance>",
+                }
+            ],
+        }
+        closed_trade = {
+            **trade,
+            "trade_id": "trade-2",
+            "symbol": "BBB",
+            "actual_buy_price": 99,
+            "quantity": 10,
+            "exit_price": 95,
+            "exit_date": "2026-12-10",
+            "realized_pnl": -40,
+            "return_percent": -4.04,
+            "plan_result": "Between stop and target",
+        }
+        break_even_trade = {
+            **trade,
+            "trade_id": "trade-3",
+            "symbol": "CCC",
+            "exit_price": 100.5,
+            "realized_pnl": 0.0,
+            "return_percent": 0.0,
+            "plan_result": "Between stop and target",
+        }
+        with patch(
+            "sector_status.load_tradebook",
+            return_value=[trade, partial_trade, closed_trade, break_even_trade],
+        ):
+            page = tradebook_page()
+
+        page_html = page.body.decode()
+        self.assertIn("Record a trade setup", page_html)
+        self.assertIn("Trade journal", page_html)
+        self.assertIn("trade-card", page_html)
+        self.assertIn("trade-card:nth-child(even)", page_html)
+        self.assertIn("Trade plan", page_html)
+        self.assertIn("Exit &amp; outcome", page_html)
+        self.assertIn("outcome-phase", page_html)
+        self.assertNotIn("trade-table", page_html)
+        self.assertIn("AAA", page_html)
+        self.assertIn("Calculated as", page_html)
+        self.assertIn('id="notes" name="notes"', page_html)
+        self.assertNotIn('name="market_conditions"', page_html)
+        self.assertIn("trade-card-phases", page_html)
+        self.assertIn("Planned date", page_html)
+        self.assertIn("Sector</span>", page_html)
+        self.assertIn("Industry</span>", page_html)
+        self.assertIn("Shares remaining", page_html)
+        self.assertIn("PARTIAL", page_html)
+        self.assertIn("Exit notes", page_html)
+        self.assertIn("4 shares · ₹110.00", page_html)
+        self.assertIn(
+            "Taking partial profit &lt;near resistance&gt;", page_html
+        )
+        self.assertIn("Add another exit", page_html)
+        self.assertIn("Notes for this exit", page_html)
+        self.assertIn("Breakout &lt;trend&gt;\nstrong volume", page_html)
+        self.assertIn("sector is outperforming", page_html)
+        self.assertNotIn("Breakout <trend>", page_html)
+        self.assertIn("1 : 2", page_html)
+        self.assertIn("₹25,000.00", page_html)
+        self.assertIn("Record first exit", page_html)
+        self.assertIn("-₹40.00", page_html)
+        self.assertIn("₹0.00", page_html)
+        self.assertIn("CLOSED", page_html)
+        self.assertIn("/tradebook-images/trade-1.png", page_html)
+        self.assertIn("copy-symbol-button", page_html)
+        self.assertIn("navigator.clipboard", page_html)
+        self.assertIn("/exits", page_html)
 
 
 class SectorDetailOrderingTests(unittest.TestCase):
