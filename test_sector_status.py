@@ -633,6 +633,12 @@ class InvestedStocksPageTests(unittest.TestCase):
                 },
             ),
             patch(
+                "sector_status.load_stock_details_lookup",
+                return_value={
+                    "AAA": {"industry": "Pharma", "name": "Alpha & <Beta> Ltd"},
+                },
+            ),
+            patch(
                 "sector_status.load_stock_notes",
                 return_value={"AAA": "Review <quarterly> & risk"},
             ),
@@ -641,8 +647,14 @@ class InvestedStocksPageTests(unittest.TestCase):
 
         page_html = page.body.decode()
         self.assertIn("<title>Invested Stocks | Stock Scanner</title>", page_html)
+        self.assertIn('<th scope="col">Company name</th>', page_html)
         self.assertIn("href='https://www.tradingview.com/chart/?symbol=NSE%3AAAA'", page_html)
         self.assertIn("data-copy-symbol='AAA'", page_html)
+        self.assertIn(
+            "<td class='investment-company-name'>Alpha &amp; &lt;Beta&gt; Ltd</td>",
+            page_html,
+        )
+        self.assertIn("<td class='investment-company-name'>—</td>", page_html)
         self.assertIn("<td class='investment-sector'>Healthcare</td>", page_html)
         self.assertIn(
             "<span class='market-cap-pill large-cap'>Large Cap</span>", page_html

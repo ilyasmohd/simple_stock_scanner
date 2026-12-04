@@ -3102,6 +3102,7 @@ def invested_stocks() -> HTMLResponse:
     """Show invested stocks with editable notes and investment controls."""
     invested_symbols = load_stock_investments()
     details_lookup = load_latest_stock_classifications(invested_symbols)
+    stock_details_lookup = load_stock_details_lookup()
     notes_lookup = load_stock_notes()
     ordered_symbols = sorted(
         invested_symbols,
@@ -3115,14 +3116,17 @@ def invested_stocks() -> HTMLResponse:
         details = details_lookup.get(symbol, {})
         sector = details.get("sector", "")
         market_cap = details.get("market_cap", "")
+        company_name = stock_details_lookup.get(symbol, {}).get("name", "")
         cap_class = market_cap.casefold().replace(" ", "-")
         escaped_symbol = html.escape(symbol, quote=True)
+        escaped_company_name = html.escape(company_name) if company_name else "—"
         escaped_sector = html.escape(sector) if sector else "—"
         escaped_market_cap = html.escape(market_cap) if market_cap else "—"
         saved_note = html.escape(notes_lookup.get(symbol, ""))
         rows.append(
             f"<tr class='investment-row' data-symbol='{escaped_symbol}'>"
             f"<td class='investment-symbol'>{_render_tradingview_link(symbol)}</td>"
+            f"<td class='investment-company-name'>{escaped_company_name}</td>"
             f"<td class='investment-sector'>{escaped_sector}</td>"
             "<td class='investment-market-cap'>"
             f"<span class='market-cap-pill {cap_class}'>"
@@ -3186,7 +3190,7 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
 .invest-toolbar p {{ margin:3px 0 0; color:var(--muted); font-size:12px; }}
 .investment-table-wrap {{ overflow-x:auto; border:1px solid var(--line);
   border-radius:14px; background:white; box-shadow:0 6px 18px #25334b08; }}
-.investment-table {{ width:100%; min-width:900px; border-collapse:collapse; text-align:left; }}
+.investment-table {{ width:100%; min-width:1040px; border-collapse:collapse; text-align:left; }}
 .investment-table th {{ padding:13px 15px; color:#758198; background:#f8f9fc;
   font-size:10px; font-weight:800; letter-spacing:.8px; text-transform:uppercase; }}
 .investment-table td {{ padding:12px 15px; border-top:1px solid #edf0f5;
@@ -3194,15 +3198,16 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
 .investment-symbol {{ width:13%; font:750 15px ui-monospace,SFMono-Regular,Menlo,monospace; }}
 .investment-symbol a {{ color:#293750; text-decoration:none; }}
 .investment-symbol a:hover {{ color:var(--accent); text-decoration:underline; }}
-.investment-sector {{ width:18%; font-weight:700; }}
-.investment-market-cap {{ width:14%; }}
+.investment-company-name {{ width:22%; font-weight:650; }}
+.investment-sector {{ width:9%; font-weight:700; }}
+.investment-market-cap {{ width:10%; }}
 .market-cap-pill {{ display:inline-flex; padding:5px 9px; border:1px solid #dfe4ed;
   border-radius:999px; color:#64718a; background:#f7f8fc; font-size:10px;
   font-weight:750; white-space:nowrap; }}
 .market-cap-pill.large-cap {{ border-color:#d6d0ff; color:#5144b8; background:#f4f2ff; }}
 .market-cap-pill.mid-cap {{ border-color:#cce3f6; color:#28638b; background:#f0f8ff; }}
 .market-cap-pill.small-cap {{ border-color:#cee8d8; color:#32734a; background:#f1faf4; }}
-.investment-notes {{ min-width:350px; }}
+.investment-notes {{ width:42%; min-width:560px; }}
 .investment-note-form {{ display:grid; grid-template-columns:minmax(0,1fr) auto;
   align-items:center; gap:6px; }}
 .investment-note-input {{ min-height:46px; width:100%; resize:vertical; padding:7px 9px;
@@ -3247,7 +3252,8 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
 <p>Sector and market cap reflect each stock's latest classified scan.</p></div></section>
 <div id="investment-table-wrap" class="investment-table-wrap"{table_hidden}>
 <table class="investment-table"><thead><tr>
-<th scope="col">Symbol</th><th scope="col">Sector</th><th scope="col">Market cap</th>
+<th scope="col">Symbol</th><th scope="col">Company name</th>
+<th scope="col">Sector</th><th scope="col">Market cap</th>
 <th scope="col">Notes</th><th scope="col">Invest</th></tr></thead>
 <tbody>{rows_html}</tbody></table></div>
 <div id="investment-empty" class="investment-empty"{empty_hidden}>
