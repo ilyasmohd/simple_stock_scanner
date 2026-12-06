@@ -74,18 +74,23 @@ SYMBOL_COPY_SCRIPT = """
 """
 
 
-def render_copy_button(symbol: str) -> str:
+def render_copy_button(
+    symbol: str, *, label: str | None = None, text: str | None = None
+) -> str:
     """Render an accessible copy button and its live feedback."""
     escaped_symbol = html.escape(symbol, quote=True)
     if not escaped_symbol:
         return ""
+    button_label = label or f"Copy {symbol}"
+    escaped_label = html.escape(button_label, quote=True)
+    visible_text = f"<span>{html.escape(text)}</span>" if text else ""
     return (
         f"<button class='copy-symbol-button' type='button' "
-        f"data-copy-symbol='{escaped_symbol}' title='Copy {escaped_symbol}' "
-        f"aria-label='Copy {escaped_symbol}'>"
+        f"data-copy-symbol='{escaped_symbol}' title='{escaped_label}' "
+        f"aria-label='{escaped_label}'>"
         "<svg aria-hidden='true' viewBox='0 0 24 24'>"
         "<rect x='9' y='9' width='12' height='12' rx='2'></rect>"
         "<path d='M15 9V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h4'>"
-        "</path></svg></button>"
+        f"</path></svg>{visible_text}</button>"
         "<span class='copy-symbol-status' aria-live='polite'></span>"
     )

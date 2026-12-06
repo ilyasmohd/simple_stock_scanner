@@ -3551,6 +3551,8 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
     ignored_symbols = load_stock_ignores()
     invested_symbols = load_stock_investments()
     weekly_sections = []
+    page_symbols = []
+    seen_symbols = set()
     for week in reversed(selected_sector["weekly_stocks"]):
         if not week["symbols"]:
             continue
@@ -3574,6 +3576,10 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
             week["symbols"],
             key=stock_sort_key,
         )
+        for symbol in ordered_symbols:
+            if symbol not in seen_symbols:
+                page_symbols.append(symbol)
+                seen_symbols.add(symbol)
         for symbol in ordered_symbols:
             escaped_symbol = html.escape(symbol, quote=True)
             status_classes = []
@@ -3699,6 +3705,11 @@ h1 {{ margin:6px 0 4px; font-size:clamp(28px,5vw,42px); line-height:1.15;
   border-radius:9px; outline:none; background:white; color:var(--ink); font:inherit;
   font-size:12px; }}
 .stock-search:focus {{ border-color:#9289ed; box-shadow:0 0 0 3px #7569ed1c; }}
+.stock-toolbar-actions {{ display:flex; align-items:center; gap:8px; }}
+.stock-toolbar .copy-symbol-button {{ width:auto; height:38px; gap:7px; padding:0 11px;
+  border-color:#dfe4ed; color:#5148b5; background:white; font:inherit;
+  font-size:12px; font-weight:700; white-space:nowrap; }}
+.stock-toolbar .copy-symbol-button:hover {{ border-color:#9289ed; background:#f7f6ff; }}
 .week-grid {{ display:flex; flex-direction:column; gap:16px; margin-bottom:18px; }}
 .week-card {{ width:100%; min-width:0; padding:18px 20px;
   border:1px solid #dce2ed; border-radius:14px;
@@ -3794,7 +3805,8 @@ h1 {{ margin:6px 0 4px; font-size:clamp(28px,5vw,42px); line-height:1.15;
 @media(max-width:600px) {{ .detail-shell {{ padding:20px 14px 40px; }}
   .detail-hero {{ align-items:flex-start; flex-direction:column; padding:24px 21px; }}
   .detail-count {{ width:100%; text-align:left; }} .stock-toolbar {{ align-items:stretch;
-  flex-direction:column; }} .stock-search {{ width:100%; }}
+  flex-direction:column; }} .stock-toolbar-actions {{ width:100%; }}
+  .stock-search {{ width:100%; }}
   .week-card {{ padding:13px 10px; }} .week-stock-table th,
   .week-stock-table td {{ padding:5px 8px; font-size:11px; }}
   .week-stock-table .symbol-code {{ font-size:15px; }} }}
@@ -3809,8 +3821,10 @@ h1 {{ margin:6px 0 4px; font-size:clamp(28px,5vw,42px); line-height:1.15;
 <span>distinct stocks</span></div></header>
 <section class="stock-toolbar"><div><h2>Selected stocks</h2>
 <p>Showing {escaped_sector} stocks from {escaped_month}, newest week first.</p></div>
+<div class="stock-toolbar-actions">
+{render_copy_button(",".join(page_symbols), label="Copy all symbols", text="Copy symbols")}
 <input id="stock-search" class="stock-search" type="search"
-placeholder="Search symbols..." aria-label="Search stock symbols"></section>
+placeholder="Search symbols..." aria-label="Search stock symbols"></div></section>
 <section id="week-grid" class="week-grid" aria-label="Weekly stocks in {escaped_sector}, {escaped_month}">
 {weekly_sections_html}</section>
 <p id="no-results" class="no-results">No matching stocks found.</p>

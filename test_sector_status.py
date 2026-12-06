@@ -1351,6 +1351,13 @@ class SectorDetailOrderingTests(unittest.TestCase):
                                     "stock_count": len(symbols),
                                     "symbols": symbols,
                                     "market_caps": market_caps,
+                                },
+                                {
+                                    "label": "Week 2",
+                                    "date_range": "Dec 8-14",
+                                    "stock_count": 2,
+                                    "symbols": ["INV_A_LARGE", "REG_A_LARGE"],
+                                    "market_caps": market_caps,
                                 }
                             ],
                         }
@@ -1374,25 +1381,43 @@ class SectorDetailOrderingTests(unittest.TestCase):
         ):
             response = sector_detail("2026-12", "FMCG")
 
+        page_html = response.body.decode()
         row_order = re.findall(
             r"<tr class='stock-row[^']*' data-symbol='([^']+)'",
-            response.body.decode(),
+            page_html,
         )
+        first_week_symbols = [
+            "INV_A_LARGE",
+            "INV_A_SMALL",
+            "INV_B_MID",
+            "REG_A_LARGE",
+            "REG_A_MID",
+            "REG_A_SMALL",
+            "REG_B_LARGE",
+            "IGN_A_LARGE",
+            "IGN_A_SMALL",
+            "IGN_B_MID",
+        ]
+        expected_symbols = [
+            "INV_A_LARGE",
+            "REG_A_LARGE",
+            "INV_A_SMALL",
+            "INV_B_MID",
+            "REG_A_MID",
+            "REG_A_SMALL",
+            "REG_B_LARGE",
+            "IGN_A_LARGE",
+            "IGN_A_SMALL",
+            "IGN_B_MID",
+        ]
         self.assertEqual(
-            row_order,
-            [
-                "INV_A_LARGE",
-                "INV_A_SMALL",
-                "INV_B_MID",
-                "REG_A_LARGE",
-                "REG_A_MID",
-                "REG_A_SMALL",
-                "REG_B_LARGE",
-                "IGN_A_LARGE",
-                "IGN_A_SMALL",
-                "IGN_B_MID",
-            ],
+            row_order, ["INV_A_LARGE", "REG_A_LARGE"] + first_week_symbols
         )
+        copied_symbols = ",".join(expected_symbols)
+        self.assertIn(
+            f"data-copy-symbol='{copied_symbols}'", page_html
+        )
+        self.assertFalse(copied_symbols.endswith(","))
 
 
 class ZerodhaPortfolioTests(unittest.TestCase):
