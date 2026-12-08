@@ -620,6 +620,69 @@ class WeeklyTopFiveChartTests(unittest.TestCase):
 
 
 class InvestedStocksPageTests(unittest.TestCase):
+    def test_stocks_are_grouped_by_sector_then_industry(self) -> None:
+        with (
+            patch(
+                "sector_status.load_stock_investments",
+                return_value={"AAA", "BBB", "CCC"},
+            ),
+            patch(
+                "sector_status.load_latest_stock_classifications",
+                return_value={
+                    "AAA": {"sector": "Healthcare"},
+                    "BBB": {"sector": "Healthcare"},
+                    "CCC": {"sector": "Energy"},
+                },
+            ),
+            patch(
+                "sector_status.load_stock_details_lookup",
+                return_value={
+                    "AAA": {"industry": "Pharma"},
+                    "BBB": {"industry": "Biotech"},
+                    "CCC": {"industry": "Oil & Gas"},
+                },
+            ),
+            patch("sector_status.load_stock_notes", return_value={}),
+        ):
+            page = invested_stocks()
+
+        page_html = page.body.decode()
+        self.assertLess(
+            page_html.index(
+                "<summary class='investment-sector-heading'>Energy</summary>"
+            ),
+            page_html.index(
+                "<summary class='investment-sector-heading'>Healthcare</summary>"
+            ),
+        )
+        self.assertLess(
+            page_html.index("data-symbol='CCC'"),
+            page_html.index("data-symbol='BBB'"),
+        )
+        self.assertLess(
+            page_html.index("data-symbol='BBB'"),
+            page_html.index("data-symbol='AAA'"),
+        )
+        self.assertIn(
+            "<tr class='investment-row' data-symbol='CCC'>"
+            "<td class='investment-sno'>1</td>",
+            page_html,
+        )
+        self.assertIn(
+            "<tr class='investment-row' data-symbol='BBB'>"
+            "<td class='investment-sno'>1</td>",
+            page_html,
+        )
+        self.assertIn(
+            "<tr class='investment-row' data-symbol='AAA'>"
+            "<td class='investment-sno'>2</td>",
+            page_html,
+        )
+        self.assertIn(
+            "sectorRows.forEach((sectorRow, index) =>",
+            page_html,
+        )
+
     def test_page_shows_metadata_notes_and_investment_controls(self) -> None:
         with (
             patch("sector_status.load_stock_investments", return_value={"AAA", "BBB"}),
@@ -635,7 +698,10 @@ class InvestedStocksPageTests(unittest.TestCase):
             patch(
                 "sector_status.load_stock_details_lookup",
                 return_value={
-                    "AAA": {"industry": "Pharma", "name": "Alpha & <Beta> Ltd"},
+                    "AAA": {
+                        "industry": "Pharma & <Biotech>",
+                        "name": "Alpha & <Beta> Ltd",
+                    },
                 },
             ),
             patch(
@@ -647,6 +713,22 @@ class InvestedStocksPageTests(unittest.TestCase):
 
         page_html = page.body.decode()
         self.assertIn("<title>Invested Stocks | Stock Scanner</title>", page_html)
+        self.assertIn(".invest-shell { width:100%; max-width:1920px;", page_html)
+        self.assertIn("min-width:1200px; border-collapse:collapse;", page_html)
+        self.assertIn(".investment-notes { width:25%; min-width:360px; }", page_html)
+        self.assertIn(
+            "color:#fff; background:#17243a; font-size:14px;",
+            page_html,
+        )
+        self.assertEqual(
+            page_html.count("<details class='investment-sector-group' open>"),
+            2,
+        )
+        self.assertIn('<th scope="col">S. No</th>', page_html)
+        self.assertEqual(
+            page_html.count("<td class='investment-sno'>1</td>"),
+            2,
+        )
         self.assertIn('<th scope="col">Company name</th>', page_html)
         self.assertIn("href='https://www.tradingview.com/chart/?symbol=NSE%3AAAA'", page_html)
         self.assertIn("data-copy-symbol='AAA'", page_html)
@@ -654,8 +736,22 @@ class InvestedStocksPageTests(unittest.TestCase):
             "<td class='investment-company-name'>Alpha &amp; &lt;Beta&gt; Ltd</td>",
             page_html,
         )
+        self.assertIn('<th scope="col">Industry</th>', page_html)
+        self.assertIn(
+            "<td class='investment-industry'>Pharma &amp; &lt;Biotech&gt;</td>",
+            page_html,
+        )
+        self.assertIn("<td class='investment-industry'>—</td>", page_html)
         self.assertIn("<td class='investment-company-name'>—</td>", page_html)
-        self.assertIn("<td class='investment-sector'>Healthcare</td>", page_html)
+        self.assertIn(
+            "<summary class='investment-sector-heading'>Healthcare</summary>",
+            page_html,
+        )
+        self.assertIn(
+            "<summary class='investment-sector-heading'>—</summary>",
+            page_html,
+        )
+        self.assertNotIn("<th scope='col'>Sector</th>", page_html)
         self.assertIn(
             "<span class='market-cap-pill large-cap'>Large Cap</span>", page_html
         )
@@ -664,7 +760,6 @@ class InvestedStocksPageTests(unittest.TestCase):
             "class='investment-toggle' type='checkbox' data-symbol='AAA' checked",
             page_html,
         )
-        self.assertIn("<td class='investment-sector'>—</td>", page_html)
         self.assertIn("<span class='market-cap-pill '>—</span>", page_html)
         self.assertIn('fetch("/api/stock-notes"', page_html)
         self.assertIn('fetch("/api/stock-investments"', page_html)

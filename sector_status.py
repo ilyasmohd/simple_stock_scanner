@@ -3104,30 +3104,45 @@ def invested_stocks() -> HTMLResponse:
     details_lookup = load_latest_stock_classifications(invested_symbols)
     stock_details_lookup = load_stock_details_lookup()
     notes_lookup = load_stock_notes()
+
+    def stock_sort_key(symbol: str) -> tuple[bool, str, bool, str, str]:
+        sector = details_lookup.get(symbol, {}).get("sector") or ""
+        industry = stock_details_lookup.get(symbol, {}).get("industry", "").strip()
+        return (
+            not bool(sector),
+            sector.casefold(),
+            not bool(industry),
+            industry.casefold(),
+            symbol,
+        )
+
     ordered_symbols = sorted(
         invested_symbols,
-        key=lambda symbol: (
-            details_lookup.get(symbol, {}).get("sector", "Unknown").casefold(),
-            symbol,
-        ),
+        key=stock_sort_key,
     )
-    rows = []
+    rows_by_sector: dict[str, list[str]] = {}
     for symbol in ordered_symbols:
         details = details_lookup.get(symbol, {})
-        sector = details.get("sector", "")
+        sector = (details.get("sector") or "").strip()
+        sector_label = sector or "—"
+        sector_rows = rows_by_sector.setdefault(sector_label, [])
+        serial_number = len(sector_rows) + 1
         market_cap = details.get("market_cap", "")
-        company_name = stock_details_lookup.get(symbol, {}).get("name", "")
+        stock_details = stock_details_lookup.get(symbol, {})
+        company_name = stock_details.get("name", "")
+        industry = stock_details.get("industry", "")
         cap_class = market_cap.casefold().replace(" ", "-")
         escaped_symbol = html.escape(symbol, quote=True)
         escaped_company_name = html.escape(company_name) if company_name else "—"
-        escaped_sector = html.escape(sector) if sector else "—"
+        escaped_industry = html.escape(industry) if industry else "—"
         escaped_market_cap = html.escape(market_cap) if market_cap else "—"
         saved_note = html.escape(notes_lookup.get(symbol, ""))
-        rows.append(
+        row_html = (
             f"<tr class='investment-row' data-symbol='{escaped_symbol}'>"
+            f"<td class='investment-sno'>{serial_number}</td>"
             f"<td class='investment-symbol'>{_render_tradingview_link(symbol)}</td>"
             f"<td class='investment-company-name'>{escaped_company_name}</td>"
-            f"<td class='investment-sector'>{escaped_sector}</td>"
+            f"<td class='investment-industry'>{escaped_industry}</td>"
             "<td class='investment-market-cap'>"
             f"<span class='market-cap-pill {cap_class}'>"
             f"{escaped_market_cap}</span></td>"
@@ -3146,7 +3161,22 @@ def invested_stocks() -> HTMLResponse:
             "<span class='investment-status' aria-live='polite'></span>"
             "</td></tr>"
         )
-    rows_html = "".join(rows)
+        sector_rows.append(row_html)
+    sector_sections = []
+    for sector_label, sector_rows in rows_by_sector.items():
+        escaped_sector = html.escape(sector_label)
+        sector_sections.append(
+            "<details class='investment-sector-group' open>"
+            f"<summary class='investment-sector-heading'>{escaped_sector}</summary>"
+            "<div class='investment-sector-table-wrap'>"
+            "<table class='investment-table'><thead><tr>"
+            '<th scope="col">S. No</th><th scope="col">Symbol</th>'
+            '<th scope="col">Company name</th><th scope="col">Industry</th>'
+            '<th scope="col">Market cap</th><th scope="col">Notes</th>'
+            '<th scope="col">Invest</th></tr></thead>'
+            f"<tbody>{''.join(sector_rows)}</tbody></table></div></details>"
+        )
+    sector_sections_html = "".join(sector_sections)
     empty_hidden = " hidden" if ordered_symbols else ""
     table_hidden = " hidden" if not ordered_symbols else ""
     return HTMLResponse(
@@ -3163,7 +3193,7 @@ def invested_stocks() -> HTMLResponse:
 body {{ margin:0; background:var(--paper); color:var(--ink);
   font:15px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }}
 a {{ color:inherit; }}
-.invest-shell {{ width:100%; max-width:1420px; margin:auto;
+.invest-shell {{ width:100%; max-width:1920px; margin:auto;
   padding:30px clamp(18px,3vw,44px) 60px; }}
 .invest-topbar {{ display:flex; justify-content:space-between; align-items:center;
   gap:16px; }}
@@ -3188,26 +3218,41 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
   gap:14px; margin-bottom:12px; }}
 .invest-toolbar h2 {{ margin:0; font-size:18px; }}
 .invest-toolbar p {{ margin:3px 0 0; color:var(--muted); font-size:12px; }}
-.investment-table-wrap {{ overflow-x:auto; border:1px solid var(--line);
+.investment-table-wrap {{ display:grid; gap:12px; }}
+.investment-sector-group {{ overflow:hidden; border:1px solid var(--line);
   border-radius:14px; background:white; box-shadow:0 6px 18px #25334b08; }}
-.investment-table {{ width:100%; min-width:1040px; border-collapse:collapse; text-align:left; }}
+.investment-sector-heading {{ display:flex; align-items:center; gap:12px;
+  padding:15px 18px; color:#fff; background:#17243a; font-size:14px;
+  font-weight:800; cursor:pointer; list-style:none; }}
+.investment-sector-heading::-webkit-details-marker {{ display:none; }}
+.investment-sector-heading:hover {{ background:#22324d; }}
+.investment-sector-heading::before {{ width:8px; height:8px; border-right:2px solid var(--mint);
+  border-bottom:2px solid var(--mint); content:""; transform:rotate(-45deg);
+  transition:transform .15s ease; }}
+.investment-sector-group[open] > .investment-sector-heading {{
+  border-bottom:1px solid #35445e; }}
+.investment-sector-group[open] > .investment-sector-heading::before {{
+  transform:rotate(45deg); }}
+.investment-sector-table-wrap {{ overflow-x:auto; }}
+.investment-table {{ width:100%; min-width:1200px; border-collapse:collapse; text-align:left; }}
 .investment-table th {{ padding:13px 15px; color:#758198; background:#f8f9fc;
   font-size:10px; font-weight:800; letter-spacing:.8px; text-transform:uppercase; }}
 .investment-table td {{ padding:12px 15px; border-top:1px solid #edf0f5;
   color:#44516a; vertical-align:middle; }}
-.investment-symbol {{ width:13%; font:750 15px ui-monospace,SFMono-Regular,Menlo,monospace; }}
+.investment-sno {{ width:50px; color:#758198; text-align:center; font-weight:700; }}
+.investment-symbol {{ width:10%; font:750 15px ui-monospace,SFMono-Regular,Menlo,monospace; }}
 .investment-symbol a {{ color:#293750; text-decoration:none; }}
 .investment-symbol a:hover {{ color:var(--accent); text-decoration:underline; }}
-.investment-company-name {{ width:22%; font-weight:650; }}
-.investment-sector {{ width:9%; font-weight:700; }}
-.investment-market-cap {{ width:10%; }}
+.investment-company-name {{ width:18%; font-weight:650; }}
+.investment-industry {{ width:13%; }}
+.investment-market-cap {{ width:9%; }}
 .market-cap-pill {{ display:inline-flex; padding:5px 9px; border:1px solid #dfe4ed;
   border-radius:999px; color:#64718a; background:#f7f8fc; font-size:10px;
   font-weight:750; white-space:nowrap; }}
 .market-cap-pill.large-cap {{ border-color:#d6d0ff; color:#5144b8; background:#f4f2ff; }}
 .market-cap-pill.mid-cap {{ border-color:#cce3f6; color:#28638b; background:#f0f8ff; }}
 .market-cap-pill.small-cap {{ border-color:#cee8d8; color:#32734a; background:#f1faf4; }}
-.investment-notes {{ width:42%; min-width:560px; }}
+.investment-notes {{ width:25%; min-width:360px; }}
 .investment-note-form {{ display:grid; grid-template-columns:minmax(0,1fr) auto;
   align-items:center; gap:6px; }}
 .investment-note-input {{ min-height:46px; width:100%; resize:vertical; padding:7px 9px;
@@ -3251,11 +3296,7 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
 <section class="invest-toolbar"><div><h2>Investment list</h2>
 <p>Sector and market cap reflect each stock's latest classified scan.</p></div></section>
 <div id="investment-table-wrap" class="investment-table-wrap"{table_hidden}>
-<table class="investment-table"><thead><tr>
-<th scope="col">Symbol</th><th scope="col">Company name</th>
-<th scope="col">Sector</th><th scope="col">Market cap</th>
-<th scope="col">Notes</th><th scope="col">Invest</th></tr></thead>
-<tbody>{rows_html}</tbody></table></div>
+{sector_sections_html}</div>
 <div id="investment-empty" class="investment-empty"{empty_hidden}>
 <strong>No active investments yet</strong>
 Mark a stock as Invest in any sector page and it will appear here.</div>
@@ -3309,7 +3350,16 @@ for (const checkbox of document.querySelectorAll(".investment-toggle")) {{
       if (!response.ok) throw new Error(result.detail || "Investment status could not be saved.");
       checkbox.checked = result.invested;
       if (!result.invested) {{
+        const sectorGroup = row.closest(".investment-sector-group");
         row.remove();
+        const sectorRows = sectorGroup.querySelectorAll(".investment-row");
+        if (sectorRows.length === 0) {{
+          sectorGroup.remove();
+        }} else {{
+          sectorRows.forEach((sectorRow, index) => {{
+            sectorRow.querySelector(".investment-sno").textContent = index + 1;
+          }});
+        }}
         const remaining = document.querySelectorAll(".investment-row").length;
         document.getElementById("invested-count").textContent = remaining;
         if (remaining === 0) {{
