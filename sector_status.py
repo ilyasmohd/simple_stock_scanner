@@ -3218,6 +3218,11 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
   gap:14px; margin-bottom:12px; }}
 .invest-toolbar h2 {{ margin:0; font-size:18px; }}
 .invest-toolbar p {{ margin:3px 0 0; color:var(--muted); font-size:12px; }}
+.invest-toolbar-actions {{ display:flex; align-items:center; gap:8px; }}
+.invest-toolbar .copy-symbol-button {{ width:auto; height:38px; gap:7px; padding:0 11px;
+  border-color:#dfe4ed; color:#5148b5; background:white; font:inherit;
+  font-size:12px; font-weight:700; white-space:nowrap; }}
+.invest-toolbar .copy-symbol-button:hover {{ border-color:#9289ed; background:#f7f6ff; }}
 .investment-table-wrap {{ display:grid; gap:12px; }}
 .investment-sector-group {{ overflow:hidden; border:1px solid var(--line);
   border-radius:14px; background:white; box-shadow:0 6px 18px #25334b08; }}
@@ -3294,7 +3299,10 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
 </div><div class="invest-total"><strong id="invested-count">{len(ordered_symbols):,}</strong>
 <span>Short Listed stocks</span></div></section>
 <section class="invest-toolbar"><div><h2>Investment list</h2>
-<p>Sector and market cap reflect each stock's latest classified scan.</p></div></section>
+<p>Sector and market cap reflect each stock's latest classified scan.</p></div>
+<div class="invest-toolbar-actions">
+{render_copy_button(",".join(ordered_symbols), label="Copy all symbols", text="Copy symbols")}
+</div></section>
 <div id="investment-table-wrap" class="investment-table-wrap"{table_hidden}>
 {sector_sections_html}</div>
 <div id="investment-empty" class="investment-empty"{empty_hidden}>

@@ -663,6 +663,7 @@ class InvestedStocksPageTests(unittest.TestCase):
             page_html.index("data-symbol='BBB'"),
             page_html.index("data-symbol='AAA'"),
         )
+        self.assertIn("data-copy-symbol='CCC,BBB,AAA'", page_html)
         self.assertIn(
             "<tr class='investment-row' data-symbol='CCC'>"
             "<td class='investment-sno'>1</td>",
