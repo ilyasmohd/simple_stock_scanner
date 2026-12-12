@@ -1,0 +1,15 @@
+
+1. if weekly rsi is above 60, buy it, no need to check relative strength
+2. if relative strength above 0 and rsi above 50 buy it
+3. if relative strength below 0 and rsi above 50 sell it
+4. if weekly rsi is above 60 but relative strength below 0, hold or buy it
+5. some times u have to take loss, thats un-avoidable, keep cool
+6. buy only if price is near to 5% of 9ema
+7. 
+
+
+
+
+or this is looking great:
+1. if weekly rsi above 60 buy , irrsepective of relative strength, buy
+2 or if both relative strength above zero buy, irespective of rsi
