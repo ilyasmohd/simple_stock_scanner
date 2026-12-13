@@ -28,12 +28,15 @@ Every Pine output is reproduced bar by bar:
     alertcondition(ma_falling)             ->  alert_declining_strength
     (added) RS line vs zero                ->  rs_position ('ABOVE_0'/'BELOW_0'/'AT_0')
     (added) ta.rsi(close, 14)              ->  rsi_14
+    (added) long RS (period 52) vs zero    ->  rs_long, long_rs_position
+    (added) RSI >= 60 -> BUY, else SELL    ->  rsi_signal
     refDateLabel (last bar only)           ->  reference_label() helper
 
 Usage (CLI, data from Yahoo Finance via yfinance):
 
     python relative_strength.py NSE:RELIANCE
     python relative_strength.py TATAMOTORS --timeframe 1d --history 30
+    python relative_strength.py TATAMOTORS --timeframe 1w --history 30 --copy
     python relative_strength.py NSE:SSWL --timeframe 4h --show-ma --rs-trend --csv sswl_rs.csv
 
 Usage (library, with your own OHLC data, e.g. from a database):
@@ -54,7 +57,6 @@ from typing import Callable, Dict, Optional, Tuple
 
 import numpy as np
 import pandas as pd
-from trend_regime import classify_series
 
 IST = "Asia/Kolkata"
 NSE_SESSION_START = "09:15"
@@ -103,16 +105,20 @@ class RSSettings:
     show_bubbles: bool = True               # Price Confirmation (show)
     length_price_sma: int = 50              # Price Confirmation period
     rsi_length: int = 14                    # (added) RSI length, on base close
+    long_length: int = 52                   # (added) Long RS period (same formula as `length`)
+    rsi_buy_level: float = 60.0             # (added) RSI >= this -> BUY, otherwise SELL
 
     def validate(self) -> None:
         if self.source not in SOURCE_FUNCS:
             raise ValueError(
                 f"source must be one of {sorted(SOURCE_FUNCS)}, got {self.source!r}"
             )
-        for name in ("length", "trend_range", "length_rs_ma", "length_price_sma", "rsi_length"):
+        for name in ("length", "trend_range", "length_rs_ma", "length_price_sma", "rsi_length", "long_length"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"{name} must be an integer >= 1, got {value!r}")
+        if isinstance(self.rsi_buy_level, bool) or not isinstance(self.rsi_buy_level, (int, float)):
+            raise ValueError(f"rsi_buy_level must be a number, got {self.rsi_buy_level!r}")
 
 
 # --------------------------------------------------------------------------- #
@@ -279,6 +285,18 @@ def compute_relative_strength(
     else:
         ma_color = np.full(len(res), GRAY, dtype=object)
 
+    # (added) Long RS: identical formula to `res`, with the long period (default 52)
+    LL = s.long_length
+    res_long = (base_symbol / base_symbol.shift(LL)) / (comp_symbol / comp_symbol.shift(LL)) - 1.0
+    res_long = res_long.replace([np.inf, -np.inf], np.nan)
+
+    # (added) RSI signal: BUY when RSI >= rsi_buy_level, SELL when below, None while RSI is na
+    rsi_series = ta_rsi(base["close"].astype(float), s.rsi_length)
+    rsi_signal = np.where(
+        rsi_series.isna(), None,
+        np.where(rsi_series >= s.rsi_buy_level, "BUY", "SELL"),
+    )
+
     nan_series = pd.Series(np.nan, index=res.index)
     result = pd.DataFrame(
         {
@@ -305,6 +323,11 @@ def compute_relative_strength(
                                     np.where(res < 0, "BELOW_0",
                                              np.where(res == 0, "AT_0", None))),
             f"rsi_{s.rsi_length}": ta_rsi(base["close"].astype(float), s.rsi_length),
+            "rs_long": res_long,
+            "long_rs_position": np.where(res_long > 0, "ABOVE_0",
+                                         np.where(res_long < 0, "BELOW_0",
+                                                  np.where(res_long == 0, "AT_0", None))),
+            "rsi_signal": rsi_signal,
         },
         index=base_symbol.index,
     )
@@ -465,9 +488,6 @@ def run_for_symbol(
     result["9ema_dist"] = (close / ema_9 - 1.0) * 100.0
     result["20ema_dist"] = (close / ema_20 - 1.0) * 100.0
 
-    regime_data = base_df.rename(columns=lambda column: str(column).title())
-    regime = classify_series(regime_data)
-    result["state"] = regime["state"].reindex(result.index)
     return result
 
 
@@ -493,6 +513,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-bubbles", dest="show_bubbles", action="store_false")
     p.add_argument("--price-sma-length", type=int, default=50)
     p.add_argument("--rsi-length", type=int, default=14, help="RSI length (default 14)")
+    p.add_argument("--long-length", type=int, default=52, help="Long RS period (default 52)")
+    p.add_argument("--rsi-buy-level", type=float, default=60.0, help="RSI >= this -> BUY, else SELL (default 60)")
     p.add_argument("--history", type=int, default=20, help="Number of most recent bars to print")
     p.add_argument("--csv", default=None, help="Save the full result to this CSV path")
     p.add_argument("--copy", action="store_true", help="Copy the output table to the Windows clipboard")
@@ -516,6 +538,8 @@ def main(argv: Optional[list] = None) -> int:
         show_bubbles=args.show_bubbles,
         length_price_sma=args.price_sma_length,
         rsi_length=args.rsi_length,
+        long_length=args.long_length,
+        rsi_buy_level=args.rsi_buy_level,
     )
     try:
         settings.validate()
@@ -528,8 +552,9 @@ def main(argv: Optional[list] = None) -> int:
 
     rsi_col = f"rsi_{settings.rsi_length}"
     table = result[
-        ["close", "9ema_dist", "20ema_dist", rsi_col, "rs_position", "state"]
+        ["close", "9ema_dist", "20ema_dist", rsi_col, "rs_position", "long_rs_position", "rsi_signal"]
     ].tail(args.history).copy()
+    table = table.rename(columns={"rs_position": "short_rs_position"})
     table.insert(0, "date", table.index.strftime("%Y-%m-%d"))
     table[rsi_col] = table[rsi_col].round(2)
     table["close"] = table["close"].round(2)

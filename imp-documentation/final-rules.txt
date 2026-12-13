@@ -13,3 +13,7 @@
 or this is looking great:
 1. if weekly rsi above 60 buy , irrsepective of relative strength, buy
 2 or if both relative strength above zero buy, irespective of rsi
+
+
+for daily:
+both relative strengh above 0, rsi above 60 and angle indicator in buy
