@@ -18,6 +18,7 @@ from urllib.parse import quote
 
 import pandas as pd
 import uvicorn
+import yfinance as yf
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import (
     FileResponse,
@@ -30,6 +31,7 @@ from kiteconnect.exceptions import KiteException, TokenException
 from openpyxl import load_workbook
 from openpyxl.styles import Font, PatternFill
 from pydantic import BaseModel, Field
+from yfinance.exceptions import YFException
 from symbol_copy import SYMBOL_COPY_CSS, SYMBOL_COPY_SCRIPT, render_copy_button
 from zerodha_sell import get_kite_client
 from zerodha_session import get_todays_access_token, router as zerodha_session_router
@@ -56,6 +58,14 @@ IGNORED_SHEET_NAME = "Ignored Stocks"
 INVESTED_SHEET_NAME = "Invested Stocks"
 TRADEBOOK_SHEET_NAME = "Tradebook"
 TRADEBOOK_EXITS_SHEET_NAME = "Tradebook Exits"
+STOCK_SETUPS_SHEET_NAME = "Stock Setups"
+STOCK_SETUP_HEADERS = [
+    "Symbol",
+    "Entry Price",
+    "ATR",
+    "Stop Loss",
+    "Updated At",
+]
 TRADEBOOK_BASE_HEADERS = [
     "Trade ID",
     "Symbol",
@@ -105,6 +115,7 @@ NON_STOCK_SHEET_NAMES = {
     INVESTED_SHEET_NAME,
     TRADEBOOK_SHEET_NAME,
     TRADEBOOK_EXITS_SHEET_NAME,
+    STOCK_SETUPS_SHEET_NAME,
 }
 MAX_TRADEBOOK_IMAGE_BYTES = 8 * 1024 * 1024
 MARKET_CAP_LABELS = {
@@ -193,6 +204,7 @@ def _render_primary_navigation(
         ("dashboard", "Dashboard", "/"),
         ("portfolio", "Portfolio", ZERODHA_PORTFOLIO_PATH),
         ("shortlist", "Shortlist", "/short-listed-stocks"),
+        ("setups", "Setup Planner", "/stock-setups"),
         ("weekly", "Weekly Rankings", "/weekly-sector-rankings"),
         ("tradebook", "Tradebook", "/tradebook"),
     )
@@ -237,6 +249,13 @@ class StockIgnoreUpdate(BaseModel):
 class StockInvestUpdate(BaseModel):
     symbol: str
     invested: bool
+
+
+class StockSetupCreate(BaseModel):
+    symbol: str = Field(max_length=40)
+    entry_price: float = Field(gt=0)
+    atr: float = Field(gt=0)
+    stop_loss: float = Field(gt=0)
 
 
 class TradeRecordValidationError(ValueError):
@@ -370,6 +389,249 @@ def load_stock_investments(masterdata_path: Path = MASTERDATA_PATH) -> set[str]:
         symbol
         for symbol, value in values.items()
         if value is True or str(value).strip().casefold() in {"true", "1", "yes"}
+    }
+
+
+def load_stock_setups(
+    masterdata_path: Path = MASTERDATA_PATH,
+) -> list[dict[str, Any]]:
+    """Load saved entry setups from the optional Stock Setups worksheet."""
+    if not masterdata_path.is_file():
+        raise FileNotFoundError(f"Master-data workbook not found: {masterdata_path}")
+
+    workbook = load_workbook(masterdata_path, read_only=True, data_only=True)
+    try:
+        if STOCK_SETUPS_SHEET_NAME not in workbook.sheetnames:
+            return []
+        worksheet = workbook[STOCK_SETUPS_SHEET_NAME]
+        headers = [str(cell.value or "").strip() for cell in worksheet[1]]
+        if headers != STOCK_SETUP_HEADERS:
+            raise ValueError(
+                f"The '{STOCK_SETUPS_SHEET_NAME}' worksheet has unexpected columns."
+            )
+
+        setups = []
+        seen_symbols = set()
+        for row in worksheet.iter_rows(min_row=2, values_only=True):
+            symbol = str(row[0] or "").strip().upper()
+            if not symbol:
+                continue
+            if symbol in seen_symbols:
+                raise ValueError(
+                    f"The '{STOCK_SETUPS_SHEET_NAME}' worksheet contains "
+                    f"duplicate entries for {symbol}."
+                )
+            seen_symbols.add(symbol)
+            try:
+                entry_price, atr, stop_loss = (float(value) for value in row[1:4])
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"The setup for {symbol} contains an invalid price or ATR."
+                ) from exc
+            if any(
+                not math.isfinite(value) or value <= 0
+                for value in (entry_price, atr, stop_loss)
+            ):
+                raise ValueError(
+                    f"The setup for {symbol} must contain positive finite values."
+                )
+            setups.append(
+                {
+                    "symbol": symbol,
+                    "entry_price": entry_price,
+                    "atr": atr,
+                    "stop_loss": stop_loss,
+                    "updated_at": str(row[4] or ""),
+                }
+            )
+        return sorted(setups, key=lambda setup: setup["symbol"])
+    finally:
+        workbook.close()
+
+
+def save_stock_setup(
+    setup: StockSetupCreate,
+    masterdata_path: Path = MASTERDATA_PATH,
+) -> dict[str, Any]:
+    """Create or update one symbol's entry setup in the master-data workbook."""
+    symbol = setup.symbol.strip().upper()
+    if not symbol:
+        raise ValueError("A stock symbol is required.")
+    for value, label in (
+        (setup.entry_price, "Entry price"),
+        (setup.atr, "ATR"),
+        (setup.stop_loss, "Stop loss"),
+    ):
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{label} must be a positive finite number.")
+    if not masterdata_path.is_file():
+        raise FileNotFoundError(f"Master-data workbook not found: {masterdata_path}")
+
+    updated_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    values = [symbol, setup.entry_price, setup.atr, setup.stop_loss, updated_at]
+    temporary_path: Path | None = None
+    try:
+        with MASTERDATA_WRITE_LOCK:
+            workbook = load_workbook(masterdata_path)
+            try:
+                if STOCK_SETUPS_SHEET_NAME in workbook.sheetnames:
+                    worksheet = workbook[STOCK_SETUPS_SHEET_NAME]
+                    headers = [
+                        str(cell.value or "").strip() for cell in worksheet[1]
+                    ]
+                    if headers != STOCK_SETUP_HEADERS:
+                        raise ValueError(
+                            f"The '{STOCK_SETUPS_SHEET_NAME}' worksheet has "
+                            "unexpected columns."
+                        )
+                else:
+                    worksheet = workbook.create_sheet(STOCK_SETUPS_SHEET_NAME)
+                    worksheet.append(STOCK_SETUP_HEADERS)
+                    worksheet.freeze_panes = "A2"
+                    worksheet.sheet_view.showGridLines = False
+                    for cell in worksheet[1]:
+                        cell.fill = PatternFill(fill_type="solid", fgColor="17243A")
+                        cell.font = Font(color="FFFFFF", bold=True)
+                    for column, width in {
+                        "A": 18,
+                        "B": 16,
+                        "C": 14,
+                        "D": 16,
+                        "E": 28,
+                    }.items():
+                        worksheet.column_dimensions[column].width = width
+
+                matching_rows = [
+                    row_number
+                    for row_number in range(2, worksheet.max_row + 1)
+                    if str(worksheet.cell(row_number, 1).value or "")
+                    .strip()
+                    .upper()
+                    == symbol
+                ]
+                if len(matching_rows) > 1:
+                    raise ValueError(
+                        f"The '{STOCK_SETUPS_SHEET_NAME}' worksheet contains "
+                        f"duplicate entries for {symbol}."
+                    )
+                updated = bool(matching_rows)
+                row_number = matching_rows[0] if updated else worksheet.max_row + 1
+                for column, value in enumerate(values, start=1):
+                    cell = worksheet.cell(row_number, column, value=value)
+                    if isinstance(value, str):
+                        cell.data_type = "s"
+                worksheet.auto_filter.ref = f"A1:E{worksheet.max_row}"
+
+                with tempfile.NamedTemporaryFile(
+                    dir=masterdata_path.parent,
+                    prefix=f".{masterdata_path.stem}-",
+                    suffix=".xlsx",
+                    delete=False,
+                ) as temporary_file:
+                    temporary_path = Path(temporary_file.name)
+                workbook.save(temporary_path)
+                os.replace(temporary_path, masterdata_path)
+                temporary_path = None
+            finally:
+                workbook.close()
+    finally:
+        if temporary_path and temporary_path.exists():
+            temporary_path.unlink()
+
+    return {
+        "symbol": symbol,
+        "entry_price": setup.entry_price,
+        "atr": setup.atr,
+        "stop_loss": setup.stop_loss,
+        "updated_at": updated_at,
+        "updated": updated,
+    }
+
+
+def fetch_stock_setup_market_data(symbol: str) -> dict[str, Any]:
+    """Fetch the latest NSE price and Wilder 14-day ATR from Yahoo Finance."""
+    normalized_symbol = symbol.strip().upper()
+    if not normalized_symbol:
+        raise ValueError("A stock symbol is required.")
+    if len(normalized_symbol) > 40:
+        raise ValueError("Stock symbols must be 40 characters or fewer.")
+
+    ticker = yf.Ticker(f"{normalized_symbol}.NS")
+    try:
+        history = ticker.history(
+            period="3mo", interval="1d", auto_adjust=False, actions=False
+        )
+    except Exception as exc:
+        raise ValueError(
+            f"Could not fetch NSE price history for {normalized_symbol}: {exc}"
+        ) from exc
+    required_columns = {"High", "Low", "Close"}
+    if history is None or history.empty or not required_columns.issubset(history.columns):
+        raise ValueError(
+            f"No usable NSE price history was returned for {normalized_symbol}."
+        )
+
+    history = history.dropna(subset=["High", "Low", "Close"])
+    if len(history) < 14:
+        raise ValueError(
+            f"At least 14 daily price bars are required to calculate ATR for "
+            f"{normalized_symbol}."
+        )
+
+    true_ranges = []
+    previous_close = None
+    for high, low, close in history[["High", "Low", "Close"]].itertuples(
+        index=False, name=None
+    ):
+        high, low, close = float(high), float(low), float(close)
+        if not all(math.isfinite(value) for value in (high, low, close)):
+            continue
+        if high <= 0 or low <= 0 or close <= 0 or high < low:
+            raise ValueError(
+                f"Invalid daily price data was returned for {normalized_symbol}."
+            )
+        true_range = high - low
+        if previous_close is not None:
+            true_range = max(
+                true_range,
+                abs(high - previous_close),
+                abs(low - previous_close),
+            )
+        true_ranges.append(true_range)
+        previous_close = close
+
+    if len(true_ranges) < 14:
+        raise ValueError(
+            f"At least 14 valid daily price bars are required to calculate ATR for "
+            f"{normalized_symbol}."
+        )
+    atr = sum(true_ranges[:14]) / 14
+    for true_range in true_ranges[14:]:
+        atr = ((atr * 13) + true_range) / 14
+
+    latest_close = float(history["Close"].iloc[-1])
+    price_source = "Yahoo Finance latest available price"
+    try:
+        quote_price = float(ticker.fast_info["last_price"])
+        if not math.isfinite(quote_price) or quote_price <= 0:
+            raise ValueError("The quote is not a positive finite number.")
+        ltp = quote_price
+    except (KeyError, TypeError, ValueError, AttributeError, YFException):
+        ltp = latest_close
+        price_source = "Yahoo Finance latest daily close (quote unavailable)"
+
+    if not math.isfinite(atr) or atr <= 0:
+        raise ValueError(f"Could not calculate a valid ATR for {normalized_symbol}.")
+    if not math.isfinite(ltp) or ltp <= 0:
+        raise ValueError(f"Could not obtain a valid latest price for {normalized_symbol}.")
+
+    latest_bar = history.index[-1]
+    return {
+        "symbol": normalized_symbol,
+        "ltp": ltp,
+        "atr": atr,
+        "price_source": price_source,
+        "price_as_of": str(latest_bar.date()),
     }
 
 
@@ -3388,6 +3650,348 @@ for (const checkbox of document.querySelectorAll(".investment-toggle")) {{
 }}
 </script>{SYMBOL_COPY_SCRIPT}</body></html>"""
     )
+
+
+@app.get("/stock-setups", response_class=HTMLResponse)
+def stock_setups_page() -> HTMLResponse:
+    """Show the setup form and saved shortlisted-stock entry plans."""
+    try:
+        setups = load_stock_setups()
+        shortlisted_symbols = sorted(load_stock_investments())
+    except (OSError, ValueError) as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Could not read stock setups: {exc}"
+        ) from exc
+
+    setup_rows = "".join(
+        "<tr>"
+        f"<td class='setup-symbol'>{_render_tradingview_link(setup['symbol'])}</td>"
+        f"<td>₹{setup['entry_price']:,.2f}</td>"
+        f"<td>₹{setup['atr']:,.2f}</td>"
+        f"<td>₹{setup['stop_loss']:,.2f}</td>"
+        f"<td>{html.escape(setup['updated_at'].replace('T', ' '))}</td>"
+        "</tr>"
+        for setup in setups
+    )
+    shortlist_options = "".join(
+        f"<option value='{html.escape(symbol, quote=True)}'></option>"
+        for symbol in shortlisted_symbols
+    )
+    empty_state = (
+        "<p class='empty-state'>No setups saved yet. Add your first stock above.</p>"
+        if not setups
+        else ""
+    )
+    table_hidden = " hidden" if not setups else ""
+    return HTMLResponse(
+        f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#101b2d">
+<title>Setup Planner | Stock Scanner</title>
+<style>
+:root {{ color-scheme:light; --ink:#17243a; --muted:#758198; --line:#e7ebf1;
+  --mint:#c5f36b; --paper:#f4f6fb; }}
+* {{ box-sizing:border-box; }}
+{SITE_NAV_CSS}
+body {{ margin:0; background:var(--paper); color:var(--ink);
+  font:15px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }}
+a {{ color:inherit; }}
+.setup-shell {{ width:100%; max-width:1500px; margin:auto;
+  padding:30px clamp(16px,3vw,44px) 60px; }}
+.setup-hero {{ display:flex; justify-content:space-between; align-items:flex-end;
+  gap:24px; margin:24px 0 20px; padding:31px clamp(22px,4vw,36px);
+  border-radius:20px; color:white;
+  background:radial-gradient(ellipse at 87% 14%,#414b82 0,transparent 38%),#101b2d;
+  box-shadow:0 16px 38px #1926441f; }}
+.eyebrow {{ color:#b3bad0; font-size:10px; font-weight:800; letter-spacing:1.5px; }}
+h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
+  letter-spacing:-1.3px; }}
+.setup-hero p {{ max-width:740px; margin:0; color:#c5ccdd; }}
+.hero-stat {{ min-width:145px; padding:15px 20px; border:1px solid #ffffff24;
+  border-radius:13px; background:#ffffff0b; text-align:center; }}
+.hero-stat strong {{ display:block; color:var(--mint); font-size:28px; line-height:1.1; }}
+.hero-stat span {{ color:#c5ccdd; font-size:11px; }}
+.setup-card,.saved-card {{ padding:22px; border:1px solid var(--line);
+  border-radius:16px; background:white; box-shadow:0 6px 20px #25334b09; }}
+.section-heading {{ display:flex; justify-content:space-between; align-items:baseline;
+  gap:12px; margin-bottom:15px; }}
+.section-heading h2 {{ margin:0; font-size:18px; }}
+.section-heading p {{ margin:3px 0 0; color:var(--muted); font-size:12px; }}
+.setup-form {{ display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:13px; }}
+.field {{ display:flex; flex-direction:column; gap:5px; min-width:0; }}
+.field label {{ color:#526078; font-size:11px; font-weight:750; }}
+.field input {{ width:100%; min-height:42px; padding:9px 11px;
+  border:1px solid #dfe4ed; border-radius:9px; outline:none;
+  color:var(--ink); background:#fcfdff; font:inherit; font-size:13px; }}
+.field input:focus {{ border-color:#9289ed; box-shadow:0 0 0 3px #7569ed1c; }}
+.field small {{ color:#8992a6; font-size:10px; }}
+.stop-control {{ display:flex; min-height:46px; align-items:center; overflow:hidden;
+  border:1px solid #dfe4ed; border-radius:10px;
+  background:linear-gradient(135deg,#fff 0%,#fbfcff 100%);
+  box-shadow:0 2px 5px #25334b08;
+  transition:border-color .16s ease,box-shadow .16s ease; }}
+.stop-control:focus-within {{ border-color:#9289ed;
+  box-shadow:0 0 0 3px #7569ed1c,0 3px 9px #25334b0c; }}
+.field .stop-control input {{ width:0; min-width:0; min-height:44px; flex:1;
+  padding:9px 10px 9px 12px; border:0; border-radius:0; outline:0;
+  background:transparent; box-shadow:none; font-variant-numeric:tabular-nums; }}
+.field .stop-control input:focus {{ border:0; box-shadow:none; }}
+.stop-distance {{ display:grid; min-width:91px; min-height:27px; flex:none;
+  place-items:center; padding:0 10px; border-left:1px solid #dfe4ed;
+  color:#32734a; font-size:12px; font-weight:850;
+  font-variant-numeric:tabular-nums; letter-spacing:.1px; white-space:nowrap; }}
+.stop-distance.above {{ color:#b33d45; }}
+.stop-distance.neutral {{ color:#8992a6; }}
+.form-actions {{ display:flex; align-items:center; gap:12px; grid-column:1/-1; }}
+.save-button {{ min-height:42px; padding:0 18px; border:0; border-radius:9px;
+  color:#18243a; background:var(--mint); font:inherit; font-size:12px;
+  font-weight:850; cursor:pointer; }}
+.save-button:hover {{ background:#b9ea59; }}
+.save-button:disabled {{ cursor:wait; opacity:.65; }}
+.form-status {{ color:#32734a; font-size:12px; }}
+.form-status.error {{ color:#b33d45; }}
+.saved-card {{ margin-top:20px; }}
+.saved-table-wrap {{ overflow-x:auto; }}
+.saved-table {{ width:100%; min-width:720px; border-collapse:collapse; text-align:left; }}
+.saved-table th {{ padding:11px 13px; color:#758198; background:#f7f8fb;
+  font-size:10px; font-weight:800; letter-spacing:.5px; text-transform:uppercase; }}
+.saved-table td {{ padding:12px 13px; border-top:1px solid #edf0f5;
+  color:#39465c; font-size:12px; }}
+.saved-table tbody tr:hover {{ background:#fafbfe; }}
+.setup-symbol {{ font-weight:800; }}
+.copy-symbol-control {{ white-space:nowrap; }}
+.empty-state {{ margin:0; padding:24px 14px; border:1px dashed #dfe4ed;
+  border-radius:11px; color:var(--muted); text-align:center; font-size:13px; }}
+{SYMBOL_COPY_CSS}
+@media(max-width:820px) {{ .setup-form {{ grid-template-columns:repeat(2,minmax(0,1fr)); }} }}
+@media(max-width:560px) {{
+  .setup-shell {{ padding-top:18px; }}
+  .setup-hero {{ align-items:flex-start; flex-direction:column; }}
+  .hero-stat {{ min-width:0; }}
+  .setup-form {{ grid-template-columns:1fr; }}
+}}
+</style></head><body><main class="setup-shell">
+{_render_primary_navigation("setups")}
+<section class="setup-hero"><div><div class="eyebrow">PLAN YOUR NEXT MOVE</div>
+<h1>Stock Setup Planner</h1>
+<p>Keep shortlisted stocks’ entry price, ATR, and stop loss together.
+Choose an existing Shortlist symbol or enter a new one. Saving a symbol again updates its setup.</p>
+</div><div class="hero-stat"><strong>{len(setups)}</strong><span>Saved setups</span></div></section>
+<section class="setup-card" aria-labelledby="setup-form-heading">
+<div class="section-heading"><div><h2 id="setup-form-heading">Add or update a setup</h2>
+<p>One setup per symbol. All prices and ATR values must be positive.</p></div></div>
+<form class="setup-form" id="setup-form">
+<div class="field"><label for="setup-symbol">Stock symbol</label>
+<input id="setup-symbol" name="symbol" list="shortlist-symbols" maxlength="40"
+autocomplete="off" placeholder="e.g. INFY" required>
+<datalist id="shortlist-symbols">{shortlist_options}</datalist></div>
+<div class="field"><label for="entry-price">Entry price (₹)</label>
+<input id="entry-price" name="entry_price" type="number" min="0.00000001"
+step="any" inputmode="decimal" placeholder="Latest price by default" required>
+<small>Defaults to the latest available price; editable.</small></div>
+<div class="field"><label for="setup-atr">ATR (₹)</label>
+<input id="setup-atr" name="atr" type="number" min="0.00000001"
+step="any" inputmode="decimal" placeholder="Calculated from daily bars" required>
+<small>14-day Wilder ATR; editable.</small></div>
+<div class="field"><label for="setup-stop-loss">Stop loss (₹)</label>
+<div class="stop-control">
+<input id="setup-stop-loss" name="stop_loss" type="number" min="0.00000001"
+step="any" inputmode="decimal" placeholder="Entry price − 2 × ATR" required>
+<output id="stop-distance" class="stop-distance neutral"
+aria-label="Stop loss percentage relative to latest available price"
+title="Stop loss percentage relative to latest available price">—</output></div>
+<small>Suggested: entry price − 2 × ATR; editable.</small>
+<small id="market-data-source">Latest available price from Yahoo Finance may be delayed.</small></div>
+<div class="form-actions"><button class="save-button" id="save-button" type="submit">
+Save setup</button><span class="form-status" id="form-status" aria-live="polite"></span></div>
+</form></section>
+<section class="saved-card" aria-labelledby="saved-setups-heading">
+<div class="section-heading"><div><h2 id="saved-setups-heading">Saved setups</h2>
+<p>Saved in the <strong>{STOCK_SETUPS_SHEET_NAME}</strong> worksheet of the master-data workbook.</p>
+</div></div>
+{empty_state}<div class="saved-table-wrap"{table_hidden}>
+<table class="saved-table"><thead><tr><th scope="col">Symbol</th>
+<th scope="col">Entry price</th><th scope="col">ATR</th>
+<th scope="col">Stop loss</th><th scope="col">Last updated</th></tr></thead>
+<tbody>{setup_rows}</tbody></table></div></section>
+</main><script>
+const symbolInput = document.getElementById("setup-symbol");
+const entryInput = document.getElementById("entry-price");
+const atrInput = document.getElementById("setup-atr");
+const stopInput = document.getElementById("setup-stop-loss");
+const stopDistance = document.getElementById("stop-distance");
+const marketDataSource = document.getElementById("market-data-source");
+const lookupStatus = document.getElementById("form-status");
+let latestPrice = null;
+let lastLoadedSymbol = "";
+let entryWasEdited = false;
+let stopWasEdited = false;
+let lookupSequence = 0;
+let lookupTimer = null;
+
+function updateStopDistance() {{
+  const stop = Number(stopInput.value);
+  if (!Number.isFinite(latestPrice) || latestPrice <= 0
+      || !Number.isFinite(stop) || stop <= 0) {{
+    stopDistance.textContent = "—";
+    stopDistance.classList.remove("above");
+    stopDistance.classList.add("neutral");
+    stopDistance.title = "Percentage appears after market data loads.";
+    return;
+  }}
+  const percent = ((stop - latestPrice) / latestPrice) * 100;
+  if (percent < 0) {{
+    stopDistance.textContent = `-${{Math.abs(percent).toFixed(2)}}%`;
+    stopDistance.classList.remove("above", "neutral");
+    stopDistance.title = `${{Math.abs(percent).toFixed(2)}}% below latest available price`;
+  }} else if (percent > 0) {{
+    stopDistance.textContent = `+${{percent.toFixed(2)}}%`;
+    stopDistance.classList.remove("neutral");
+    stopDistance.classList.add("above");
+    stopDistance.title = `${{percent.toFixed(2)}}% above latest available price`;
+  }} else {{
+    stopDistance.textContent = "0.00%";
+    stopDistance.classList.remove("above", "neutral");
+    stopDistance.title = "At the latest available price";
+  }}
+}}
+
+function updateRecommendedStop() {{
+  const entry = Number(entryInput.value);
+  const atr = Number(atrInput.value);
+  const suggestedStop = entry - (2 * atr);
+  if (!stopWasEdited && Number.isFinite(suggestedStop) && suggestedStop > 0) {{
+    stopInput.value = suggestedStop.toFixed(2);
+  }} else if (!stopWasEdited && entry > 0 && atr > 0) {{
+    stopInput.value = "";
+    lookupStatus.textContent = "2 × ATR is larger than entry; enter a positive stop manually.";
+    lookupStatus.classList.add("error");
+  }}
+  updateStopDistance();
+}}
+
+async function loadMarketData() {{
+  const symbol = symbolInput.value.trim().toUpperCase();
+  if (!symbol) return;
+  if (symbol !== lastLoadedSymbol) {{
+    entryWasEdited = false;
+    stopWasEdited = false;
+    latestPrice = null;
+    updateStopDistance();
+  }}
+  const sequence = ++lookupSequence;
+  lookupStatus.textContent = "Loading ATR and latest price...";
+  lookupStatus.classList.remove("error");
+  try {{
+    const response = await fetch(
+      `/api/stock-setups/market-data?symbol=${{encodeURIComponent(symbol)}}`
+    );
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.detail || "Market data could not be loaded.");
+    if (sequence !== lookupSequence || symbol !== symbolInput.value.trim().toUpperCase()) return;
+    latestPrice = Number(result.ltp);
+    if (!Number.isFinite(latestPrice) || latestPrice <= 0) {{
+      throw new Error("The latest price returned for this symbol is invalid.");
+    }}
+    if (!entryWasEdited) entryInput.value = latestPrice.toFixed(2);
+    atrInput.value = Number(result.atr).toFixed(2);
+    lastLoadedSymbol = symbol;
+    updateRecommendedStop();
+    marketDataSource.textContent =
+      `${{result.price_source}} · as of ${{result.price_as_of}}. Price may be delayed.`;
+    lookupStatus.textContent = "Market data loaded. Review the suggested stop.";
+  }} catch (error) {{
+    if (sequence !== lookupSequence) return;
+    lookupStatus.textContent = error.message || "Market data could not be loaded.";
+    lookupStatus.classList.add("error");
+    marketDataSource.textContent = "Check the symbol or try again later.";
+  }}
+}}
+
+symbolInput.addEventListener("input", () => {{
+  window.clearTimeout(lookupTimer);
+  lookupTimer = window.setTimeout(loadMarketData, 600);
+}});
+symbolInput.addEventListener("change", () => {{
+  window.clearTimeout(lookupTimer);
+  loadMarketData();
+}});
+entryInput.addEventListener("input", () => {{
+  entryWasEdited = true;
+  updateRecommendedStop();
+}});
+atrInput.addEventListener("input", updateRecommendedStop);
+stopInput.addEventListener("input", () => {{
+  stopWasEdited = true;
+  updateStopDistance();
+}});
+
+document.getElementById("setup-form").addEventListener("submit", async (event) => {{
+  event.preventDefault();
+  const form = event.currentTarget;
+  const saveButton = document.getElementById("save-button");
+  const status = document.getElementById("form-status");
+  const formData = new FormData(form);
+  status.textContent = "";
+  status.classList.remove("error");
+  saveButton.disabled = true;
+  try {{
+    const response = await fetch("/api/stock-setups", {{
+      method: "POST",
+      headers: {{ "Content-Type": "application/json" }},
+      body: JSON.stringify({{
+        symbol: formData.get("symbol"),
+        entry_price: Number(formData.get("entry_price")),
+        atr: Number(formData.get("atr")),
+        stop_loss: Number(formData.get("stop_loss"))
+      }})
+    }});
+    const result = await response.json();
+    if (!response.ok) {{
+      throw new Error(result.detail || "Could not save this setup.");
+    }}
+    status.textContent = result.updated ? "Setup updated." : "Setup saved.";
+    window.setTimeout(() => window.location.reload(), 650);
+  }} catch (error) {{
+    status.textContent = error.message || "Could not save this setup.";
+    status.classList.add("error");
+    saveButton.disabled = false;
+  }}
+}});
+</script>{SYMBOL_COPY_SCRIPT}</body></html>"""
+    )
+
+
+@app.post("/api/stock-setups")
+def create_stock_setup(setup: StockSetupCreate) -> dict[str, Any]:
+    """Validate and save an entry setup."""
+    if not setup.symbol.strip():
+        raise HTTPException(status_code=422, detail="A stock symbol is required.")
+    for value, label in (
+        (setup.entry_price, "Entry price"),
+        (setup.atr, "ATR"),
+        (setup.stop_loss, "Stop loss"),
+    ):
+        if not math.isfinite(value):
+            raise HTTPException(
+                status_code=422, detail=f"{label} must be a finite number."
+            )
+    try:
+        return save_stock_setup(setup)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Could not save the stock setup: {exc}"
+        ) from exc
+
+
+@app.get("/api/stock-setups/market-data")
+def stock_setup_market_data(symbol: str) -> dict[str, Any]:
+    """Return the latest available price and 14-day ATR for an NSE symbol."""
+    try:
+        return fetch_stock_setup_market_data(symbol)
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @app.get("/weekly-sector-rankings", response_class=HTMLResponse)

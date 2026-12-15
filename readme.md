@@ -67,6 +67,22 @@ latest classified sector and market cap from the scan CSV. Notes can be edited
 there, and unchecking **Invested** removes the stock from the list and the
 `Invested Stocks` worksheet.
 
+## Stock setup planner
+
+Open **Setup Planner** from the top navigation or at
+`http://127.0.0.1:8001/stock-setups` to record an entry price, ATR, and stop
+loss for a shortlisted stock. Existing Shortlist symbols are offered as
+suggestions, and any symbol can be entered manually. Setups are saved in the
+`Stock Setups` worksheet of `masterdata_excels/ticker-master-data.xlsx`, one
+row per symbol; saving an existing symbol updates its values and timestamp.
+When a symbol is entered or selected, the page fetches its latest available
+price and calculates the 14-day Wilder ATR using daily Yahoo Finance data. The
+entry price defaults to the latest available price, and the suggested stop is
+two ATRs below the entry price. The stop's percentage distance below (or above)
+the latest available price updates as you edit it. Entry, ATR, and stop values
+remain editable. Yahoo Finance prices may be delayed; the 2-ATR stop is a
+planning default, not a universal trading rule.
+
 ## Tradebook
 
 Open **Tradebook** from the sector dashboard to record a planned or completed
