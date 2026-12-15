@@ -14,7 +14,7 @@ import webbrowser
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 import pandas as pd
 import uvicorn
@@ -59,13 +59,39 @@ INVESTED_SHEET_NAME = "Invested Stocks"
 TRADEBOOK_SHEET_NAME = "Tradebook"
 TRADEBOOK_EXITS_SHEET_NAME = "Tradebook Exits"
 STOCK_SETUPS_SHEET_NAME = "Stock Setups"
-STOCK_SETUP_HEADERS = [
+STOCK_SETUP_LEGACY_HEADERS = [
     "Symbol",
     "Entry Price",
     "ATR",
     "Stop Loss",
     "Updated At",
 ]
+STOCK_SETUP_PLAN_HEADERS = [
+    "ATR Period (days)",
+    "Risk per Share (1R)",
+    "Reward per Share (2R)",
+    "Expected Target Price (2:1)",
+    "Target Move (%)",
+    "Total Account Capital",
+    "Max Account Risk (1%)",
+    "Position Size (Shares)",
+    "Total Capital Deployed",
+    "Capital Deployed (%)",
+    "Actual Rupee Risk",
+    "Expected Profit at 2:1",
+]
+STOCK_SETUP_PREVIOUS_HEADERS = [
+    *STOCK_SETUP_LEGACY_HEADERS,
+    *STOCK_SETUP_PLAN_HEADERS,
+]
+STOCK_SETUP_HEADERS = [
+    *STOCK_SETUP_PREVIOUS_HEADERS,
+    "LTP",
+]
+STOCK_SETUP_COLUMN_WIDTHS = (
+    18, 16, 14, 16, 28, 16, 20, 20, 25,
+    16, 22, 22, 20, 22, 18, 19, 24, 16,
+)
 TRADEBOOK_BASE_HEADERS = [
     "Trade ID",
     "Symbol",
@@ -255,7 +281,8 @@ class StockSetupCreate(BaseModel):
     symbol: str = Field(max_length=40)
     entry_price: float = Field(gt=0)
     atr: float = Field(gt=0)
-    stop_loss: float = Field(gt=0)
+    account_capital: float = Field(gt=0)
+    ltp: float = Field(gt=0)
 
 
 class TradeRecordValidationError(ValueError):
@@ -405,10 +432,15 @@ def load_stock_setups(
             return []
         worksheet = workbook[STOCK_SETUPS_SHEET_NAME]
         headers = [str(cell.value or "").strip() for cell in worksheet[1]]
-        if headers != STOCK_SETUP_HEADERS:
+        if headers not in (
+            STOCK_SETUP_LEGACY_HEADERS,
+            STOCK_SETUP_PREVIOUS_HEADERS,
+            STOCK_SETUP_HEADERS,
+        ):
             raise ValueError(
                 f"The '{STOCK_SETUPS_SHEET_NAME}' worksheet has unexpected columns."
             )
+        header_indexes = {header: index for index, header in enumerate(headers)}
 
         setups = []
         seen_symbols = set()
@@ -435,13 +467,74 @@ def load_stock_setups(
                 raise ValueError(
                     f"The setup for {symbol} must contain positive finite values."
                 )
+            plan_values = {
+                "risk_per_share": "Risk per Share (1R)",
+                "reward_per_share": "Reward per Share (2R)",
+                "target_price": "Expected Target Price (2:1)",
+                "target_move_percent": "Target Move (%)",
+                "account_capital": "Total Account Capital",
+                "max_account_risk": "Max Account Risk (1%)",
+                "position_size_shares": "Position Size (Shares)",
+                "total_capital_deployed": "Total Capital Deployed",
+                "capital_deployed_percent": "Capital Deployed (%)",
+                "actual_rupee_risk": "Actual Rupee Risk",
+                "expected_profit": "Expected Profit at 2:1",
+                "ltp": "LTP",
+            }
+            stored_plan = {}
+            for key, header in plan_values.items():
+                column = header_indexes.get(header)
+                value = row[column] if column is not None and column < len(row) else None
+                if value is None:
+                    stored_plan[key] = None
+                    continue
+                try:
+                    numeric_value = float(value)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"The saved {header} for {symbol} is not a valid number."
+                    ) from exc
+                if not math.isfinite(numeric_value):
+                    raise ValueError(
+                        f"The saved {header} for {symbol} must be finite."
+                    )
+                if key == "position_size_shares":
+                    if numeric_value < 0 or not numeric_value.is_integer():
+                        raise ValueError(
+                            f"The saved position size for {symbol} must be a "
+                            "non-negative whole number."
+                        )
+                    stored_plan[key] = int(numeric_value)
+                else:
+                    stored_plan[key] = numeric_value
+            atr_period_value = (
+                row[header_indexes["ATR Period (days)"]]
+                if "ATR Period (days)" in header_indexes
+                and header_indexes["ATR Period (days)"] < len(row)
+                else 14
+            )
+            if atr_period_value is not None:
+                try:
+                    atr_period_days = int(atr_period_value)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"The saved ATR period for {symbol} is invalid."
+                    ) from exc
+            else:
+                atr_period_days = None
+            if stored_plan["ltp"] is None:
+                stored_plan["ltp"] = entry_price
+            elif stored_plan["ltp"] <= 0:
+                raise ValueError(f"The saved LTP for {symbol} must be positive.")
             setups.append(
                 {
                     "symbol": symbol,
                     "entry_price": entry_price,
                     "atr": atr,
+                    "atr_period_days": atr_period_days,
                     "stop_loss": stop_loss,
                     "updated_at": str(row[4] or ""),
+                    **stored_plan,
                 }
             )
         return sorted(setups, key=lambda setup: setup["symbol"])
@@ -453,22 +546,101 @@ def save_stock_setup(
     setup: StockSetupCreate,
     masterdata_path: Path = MASTERDATA_PATH,
 ) -> dict[str, Any]:
-    """Create or update one symbol's entry setup in the master-data workbook."""
+    """Create or update a calculated trade plan in the master-data workbook."""
     symbol = setup.symbol.strip().upper()
     if not symbol:
         raise ValueError("A stock symbol is required.")
     for value, label in (
         (setup.entry_price, "Entry price"),
         (setup.atr, "ATR"),
-        (setup.stop_loss, "Stop loss"),
+        (setup.account_capital, "Total account capital"),
+        (setup.ltp, "Latest market price"),
     ):
         if not math.isfinite(value) or value <= 0:
             raise ValueError(f"{label} must be a positive finite number.")
+
+    risk_per_share = 3 * setup.atr
+    stop_loss = setup.entry_price - risk_per_share
+    if not math.isfinite(risk_per_share) or not math.isfinite(stop_loss) or stop_loss <= 0:
+        raise ValueError(
+            "3 × ATR must be less than the entry price to produce a positive stop loss."
+        )
+    reward_per_share = 2 * risk_per_share
+    target_price = setup.entry_price + reward_per_share
+    max_account_risk = setup.account_capital * 0.01
+    fractional_position_size = max_account_risk / risk_per_share
+    if not all(
+        math.isfinite(value)
+        for value in (reward_per_share, target_price, max_account_risk, fractional_position_size)
+    ):
+        raise ValueError("The calculated trade plan contains a non-finite value.")
+    position_size = math.floor(fractional_position_size)
+    if position_size < 1:
+        raise ValueError(
+            "The 1% account-risk budget is too small to buy one share at the "
+            "3 × ATR stop distance."
+        )
+    capital_deployed = position_size * setup.entry_price
+    target_move_percent = ((target_price - setup.ltp) / setup.ltp) * 100
+    capital_deployed_percent = (
+        capital_deployed / setup.account_capital
+    ) * 100
+    actual_rupee_risk = position_size * risk_per_share
+    expected_profit = position_size * reward_per_share
+    if not all(
+        math.isfinite(value)
+        for value in (
+            reward_per_share,
+            target_price,
+            max_account_risk,
+            capital_deployed,
+            target_move_percent,
+            capital_deployed_percent,
+            actual_rupee_risk,
+            expected_profit,
+            target_move_percent,
+        )
+    ):
+        raise ValueError("The calculated trade plan contains a non-finite value.")
     if not masterdata_path.is_file():
         raise FileNotFoundError(f"Master-data workbook not found: {masterdata_path}")
 
     updated_at = datetime.now().astimezone().isoformat(timespec="seconds")
-    values = [symbol, setup.entry_price, setup.atr, setup.stop_loss, updated_at]
+    calculated_values = {
+        "atr_period_days": 22,
+        "risk_per_share": risk_per_share,
+        "reward_per_share": reward_per_share,
+        "target_price": target_price,
+        "target_move_percent": target_move_percent,
+        "account_capital": setup.account_capital,
+        "max_account_risk": max_account_risk,
+        "position_size_shares": position_size,
+        "total_capital_deployed": capital_deployed,
+        "capital_deployed_percent": capital_deployed_percent,
+        "actual_rupee_risk": actual_rupee_risk,
+        "expected_profit": expected_profit,
+        "ltp": setup.ltp,
+    }
+    setup_values = {
+        "Symbol": symbol,
+        "Entry Price": setup.entry_price,
+        "ATR": setup.atr,
+        "Stop Loss": stop_loss,
+        "Updated At": updated_at,
+        "ATR Period (days)": calculated_values["atr_period_days"],
+        "Risk per Share (1R)": calculated_values["risk_per_share"],
+        "Reward per Share (2R)": calculated_values["reward_per_share"],
+        "Expected Target Price (2:1)": calculated_values["target_price"],
+        "Target Move (%)": calculated_values["target_move_percent"],
+        "Total Account Capital": calculated_values["account_capital"],
+        "Max Account Risk (1%)": calculated_values["max_account_risk"],
+        "Position Size (Shares)": calculated_values["position_size_shares"],
+        "Total Capital Deployed": calculated_values["total_capital_deployed"],
+        "Capital Deployed (%)": calculated_values["capital_deployed_percent"],
+        "Actual Rupee Risk": calculated_values["actual_rupee_risk"],
+        "Expected Profit at 2:1": calculated_values["expected_profit"],
+        "LTP": calculated_values["ltp"],
+    }
     temporary_path: Path | None = None
     try:
         with MASTERDATA_WRITE_LOCK:
@@ -479,7 +651,36 @@ def save_stock_setup(
                     headers = [
                         str(cell.value or "").strip() for cell in worksheet[1]
                     ]
-                    if headers != STOCK_SETUP_HEADERS:
+                    if headers == STOCK_SETUP_LEGACY_HEADERS:
+                        for column, header in enumerate(
+                            STOCK_SETUP_HEADERS[len(STOCK_SETUP_LEGACY_HEADERS) :],
+                            start=len(STOCK_SETUP_LEGACY_HEADERS) + 1,
+                        ):
+                            cell = worksheet.cell(1, column, value=header)
+                            cell.fill = PatternFill(
+                                fill_type="solid", fgColor="17243A"
+                            )
+                            cell.font = Font(color="FFFFFF", bold=True)
+                        for row_number in range(2, worksheet.max_row + 1):
+                            if worksheet.cell(row_number, 1).value:
+                                worksheet.cell(row_number, 6, value=14)
+                                worksheet.cell(
+                                    row_number, 18,
+                                    value=worksheet.cell(row_number, 2).value,
+                                )
+                        headers = STOCK_SETUP_HEADERS
+                    elif headers == STOCK_SETUP_PREVIOUS_HEADERS:
+                        cell = worksheet.cell(1, 18, value="LTP")
+                        cell.fill = PatternFill(fill_type="solid", fgColor="17243A")
+                        cell.font = Font(color="FFFFFF", bold=True)
+                        for row_number in range(2, worksheet.max_row + 1):
+                            if worksheet.cell(row_number, 1).value:
+                                worksheet.cell(
+                                    row_number, 18,
+                                    value=worksheet.cell(row_number, 2).value,
+                                )
+                        headers = STOCK_SETUP_HEADERS
+                    elif headers != STOCK_SETUP_HEADERS:
                         raise ValueError(
                             f"The '{STOCK_SETUPS_SHEET_NAME}' worksheet has "
                             "unexpected columns."
@@ -492,14 +693,10 @@ def save_stock_setup(
                     for cell in worksheet[1]:
                         cell.fill = PatternFill(fill_type="solid", fgColor="17243A")
                         cell.font = Font(color="FFFFFF", bold=True)
-                    for column, width in {
-                        "A": 18,
-                        "B": 16,
-                        "C": 14,
-                        "D": 16,
-                        "E": 28,
-                    }.items():
-                        worksheet.column_dimensions[column].width = width
+                for column, width in zip(
+                    "ABCDEFGHIJKLMNOPQR", STOCK_SETUP_COLUMN_WIDTHS
+                ):
+                    worksheet.column_dimensions[column].width = width
 
                 matching_rows = [
                     row_number
@@ -516,11 +713,12 @@ def save_stock_setup(
                     )
                 updated = bool(matching_rows)
                 row_number = matching_rows[0] if updated else worksheet.max_row + 1
-                for column, value in enumerate(values, start=1):
+                for column, header in enumerate(STOCK_SETUP_HEADERS, start=1):
+                    value = setup_values[header]
                     cell = worksheet.cell(row_number, column, value=value)
                     if isinstance(value, str):
                         cell.data_type = "s"
-                worksheet.auto_filter.ref = f"A1:E{worksheet.max_row}"
+                worksheet.auto_filter.ref = f"A1:R{worksheet.max_row}"
 
                 with tempfile.NamedTemporaryFile(
                     dir=masterdata_path.parent,
@@ -542,14 +740,94 @@ def save_stock_setup(
         "symbol": symbol,
         "entry_price": setup.entry_price,
         "atr": setup.atr,
-        "stop_loss": setup.stop_loss,
+        **calculated_values,
+        "stop_loss": stop_loss,
         "updated_at": updated_at,
         "updated": updated,
     }
 
 
+def delete_stock_setup(
+    symbol: str,
+    masterdata_path: Path = MASTERDATA_PATH,
+) -> bool:
+    """Delete one symbol's saved setup from the master-data workbook."""
+    normalized_symbol = symbol.strip().upper()
+    if not normalized_symbol:
+        raise ValueError("A stock symbol is required.")
+    if len(normalized_symbol) > 40:
+        raise ValueError("Stock symbols must be 40 characters or fewer.")
+    if not masterdata_path.is_file():
+        raise FileNotFoundError(f"Master-data workbook not found: {masterdata_path}")
+
+    temporary_path: Path | None = None
+    try:
+        with MASTERDATA_WRITE_LOCK:
+            workbook = load_workbook(masterdata_path)
+            try:
+                if STOCK_SETUPS_SHEET_NAME not in workbook.sheetnames:
+                    return False
+                worksheet = workbook[STOCK_SETUPS_SHEET_NAME]
+                headers = [str(cell.value or "").strip() for cell in worksheet[1]]
+                if headers not in (
+                    STOCK_SETUP_LEGACY_HEADERS,
+                    STOCK_SETUP_PREVIOUS_HEADERS,
+                    STOCK_SETUP_HEADERS,
+                ):
+                    raise ValueError(
+                        f"The '{STOCK_SETUPS_SHEET_NAME}' worksheet has "
+                        "unexpected columns."
+                    )
+
+                matching_rows = [
+                    row_number
+                    for row_number in range(2, worksheet.max_row + 1)
+                    if str(worksheet.cell(row_number, 1).value or "")
+                    .strip()
+                    .upper()
+                    == normalized_symbol
+                ]
+                if len(matching_rows) > 1:
+                    raise ValueError(
+                        f"The '{STOCK_SETUPS_SHEET_NAME}' worksheet contains "
+                        f"duplicate entries for {normalized_symbol}."
+                    )
+                if not matching_rows:
+                    return False
+
+                worksheet.delete_rows(matching_rows[0], 1)
+                last_column = (
+                    "E"
+                    if headers == STOCK_SETUP_LEGACY_HEADERS
+                    else "Q"
+                    if headers == STOCK_SETUP_PREVIOUS_HEADERS
+                    else "R"
+                )
+                worksheet.auto_filter.ref = (
+                    f"A1:{last_column}{worksheet.max_row}"
+                    if worksheet.max_row > 1
+                    else f"A1:{last_column}1"
+                )
+                with tempfile.NamedTemporaryFile(
+                    dir=masterdata_path.parent,
+                    prefix=f".{masterdata_path.stem}-",
+                    suffix=".xlsx",
+                    delete=False,
+                ) as temporary_file:
+                    temporary_path = Path(temporary_file.name)
+                workbook.save(temporary_path)
+                os.replace(temporary_path, masterdata_path)
+                temporary_path = None
+                return True
+            finally:
+                workbook.close()
+    finally:
+        if temporary_path and temporary_path.exists():
+            temporary_path.unlink()
+
+
 def fetch_stock_setup_market_data(symbol: str) -> dict[str, Any]:
-    """Fetch the latest NSE price and Wilder 14-day ATR from Yahoo Finance."""
+    """Fetch the latest NSE price and Wilder 22-day ATR from Yahoo Finance."""
     normalized_symbol = symbol.strip().upper()
     if not normalized_symbol:
         raise ValueError("A stock symbol is required.")
@@ -572,9 +850,10 @@ def fetch_stock_setup_market_data(symbol: str) -> dict[str, Any]:
         )
 
     history = history.dropna(subset=["High", "Low", "Close"])
-    if len(history) < 14:
+    atr_period = 22
+    if len(history) < atr_period:
         raise ValueError(
-            f"At least 14 daily price bars are required to calculate ATR for "
+            f"At least {atr_period} daily price bars are required to calculate ATR for "
             f"{normalized_symbol}."
         )
 
@@ -600,14 +879,14 @@ def fetch_stock_setup_market_data(symbol: str) -> dict[str, Any]:
         true_ranges.append(true_range)
         previous_close = close
 
-    if len(true_ranges) < 14:
+    if len(true_ranges) < atr_period:
         raise ValueError(
-            f"At least 14 valid daily price bars are required to calculate ATR for "
+            f"At least {atr_period} valid daily price bars are required to calculate ATR for "
             f"{normalized_symbol}."
         )
-    atr = sum(true_ranges[:14]) / 14
-    for true_range in true_ranges[14:]:
-        atr = ((atr * 13) + true_range) / 14
+    atr = sum(true_ranges[:atr_period]) / atr_period
+    for true_range in true_ranges[atr_period:]:
+        atr = ((atr * (atr_period - 1)) + true_range) / atr_period
 
     latest_close = float(history["Close"].iloc[-1])
     price_source = "Yahoo Finance latest available price"
@@ -3087,10 +3366,10 @@ class="{realized_pnl_class}">{realized_pnl_display}</strong>
 <div class="field"><label for="symbol">Stock symbol</label>
 <input id="symbol" name="symbol" maxlength="40" placeholder="e.g. RELIANCE" required></div>
 <div class="field"><label for="buy-price">Planned buy price (₹)</label>
-<input id="buy-price" name="buy_price" type="number" min="0.01" step="0.01"
+<input id="buy-price" name="buy_price" type="number" min="0.01" step="any"
 placeholder="0.00" required></div>
 <div class="field"><label for="target-price">Target price (₹)</label>
-<input id="target-price" name="target_price" type="number" min="0.01" step="0.01"
+<input id="target-price" name="target_price" type="number" min="0.01" step="any"
 placeholder="0.00" required></div>
 <div class="field"><label for="sector">Sector</label>
 <input id="sector" name="sector" maxlength="120" placeholder="e.g. Energy" required></div>
@@ -3098,14 +3377,14 @@ placeholder="0.00" required></div>
 <input id="industry" name="industry" maxlength="120" placeholder="e.g. Oil &amp; Gas"
 required></div>
 <div class="field"><label for="stop-loss">Stop loss (₹)</label>
-<input id="stop-loss" name="stop_loss" type="number" min="0.01" step="0.01"
+<input id="stop-loss" name="stop_loss" type="number" min="0.01" step="any"
 placeholder="0.00" required></div>
 <div class="field"><label for="risk-reward-display">Risk : reward</label>
 <output id="risk-reward-display" class="rr-output">Enter buy, stop and target.</output>
 <small>Calculated as (target − buy) ÷ (buy − stop loss).</small></div>
-<div class="field"><label for="investment-amount">Planned investment (₹)</label>
+<div class="field"><label id="investment-label" for="investment-amount">Planned investment (₹)</label>
 <input id="investment-amount" name="investment_amount" type="number" min="0.01"
-step="0.01" placeholder="Amount to deploy" required></div>
+step="any" placeholder="Amount to deploy" required></div>
 <div class="field"><label for="buy-date">Buy date</label>
 <input id="buy-date" name="buy_date" type="date" value="{date.today().isoformat()}"
 required></div>
@@ -3116,7 +3395,7 @@ accept="image/png,image/jpeg,image/webp" required>
 <div class="field field-wide"><label for="notes">Entry notes</label>
 <textarea id="notes" name="notes" maxlength="4000"
 placeholder="Write your reasons for the trade and any relevant market context."></textarea>
-<small>Optional · maximum 4,000 characters.</small></div>
+<small id="notes-help">Optional · maximum 4,000 characters.</small></div>
 <div class="form-actions"><button class="save-button" type="submit">Save trade setup</button>
 <span id="form-status" class="form-status" aria-live="polite"></span></div>
 </form></section>
@@ -3140,6 +3419,8 @@ const buyPriceInput = document.getElementById("buy-price");
 const targetPriceInput = document.getElementById("target-price");
 const stopLossInput = document.getElementById("stop-loss");
 const riskRewardOutput = document.getElementById("risk-reward-display");
+const tradeSetupParams = new URLSearchParams(window.location.search);
+const fromSetupPurchase = tradeSetupParams.get("from_setup") === "1";
 const updateRiskReward = () => {{
   const buyPrice = Number(buyPriceInput.value);
   const targetPrice = Number(targetPriceInput.value);
@@ -3162,6 +3443,34 @@ const updateRiskReward = () => {{
 [buyPriceInput, targetPriceInput, stopLossInput].forEach(input => {{
   input.addEventListener("input", updateRiskReward);
 }});
+if (fromSetupPurchase) {{
+  for (const [fieldId, parameter] of [
+    ["symbol", "symbol"],
+    ["buy-price", "buy_price"],
+    ["target-price", "target_price"],
+    ["sector", "sector"],
+    ["industry", "industry"],
+    ["stop-loss", "stop_loss"],
+    ["investment-amount", "investment_amount"],
+    ["buy-date", "buy_date"]
+  ]) {{
+    const value = tradeSetupParams.get(parameter);
+    if (value !== null && value !== "") {{
+      document.getElementById(fieldId).value = value;
+    }}
+  }}
+  document.querySelector("label[for='buy-price']").textContent = "Buy price (₹)";
+  document.getElementById("investment-label").textContent = "Amount invested (₹)";
+  document.getElementById("new-trade-heading").textContent = "Complete purchase record";
+  document.querySelector("label[for='notes']").textContent = "Entry notes (required)";
+  document.getElementById("notes").required = true;
+  document.getElementById("notes-help").textContent =
+    "Required for a purchase from a saved setup · maximum 4,000 characters.";
+  saveButton.textContent = "Save purchase to tradebook";
+  formStatus.textContent =
+    "Setup details are prefilled. Confirm sector and industry, attach the TradingView screenshot, and add entry notes.";
+  updateRiskReward();
+}}
 const imageToBase64 = file => new Promise((resolve, reject) => {{
   const reader = new FileReader();
   reader.onload = () => resolve(String(reader.result).split(",", 2)[1]);
@@ -3238,7 +3547,7 @@ tradeForm.addEventListener("submit", async event => {{
     }});
     const result = await response.json();
     if (!response.ok) throw new Error(result.detail || "Could not save this trade.");
-    window.location.reload();
+    window.location.assign("/tradebook");
   }} catch (error) {{
     formStatus.textContent = error.message || "Could not save this trade.";
     formStatus.classList.add("error");
@@ -3658,21 +3967,118 @@ def stock_setups_page() -> HTMLResponse:
     try:
         setups = load_stock_setups()
         shortlisted_symbols = sorted(load_stock_investments())
+        setup_symbols = {setup["symbol"] for setup in setups}
+        sector_lookup = load_latest_stock_classifications(setup_symbols)
+        stock_details_lookup = (
+            load_stock_details_lookup() if setup_symbols else {}
+        )
     except (OSError, ValueError) as exc:
         raise HTTPException(
             status_code=500, detail=f"Could not read stock setups: {exc}"
         ) from exc
 
-    setup_rows = "".join(
-        "<tr>"
-        f"<td class='setup-symbol'>{_render_tradingview_link(setup['symbol'])}</td>"
-        f"<td>₹{setup['entry_price']:,.2f}</td>"
-        f"<td>₹{setup['atr']:,.2f}</td>"
-        f"<td>₹{setup['stop_loss']:,.2f}</td>"
-        f"<td>{html.escape(setup['updated_at'].replace('T', ' '))}</td>"
-        "</tr>"
-        for setup in setups
-    )
+    def format_setup_money(value: float | None) -> str:
+        return f"₹{value:,.2f}" if value is not None else "—"
+
+    setup_rows = []
+    for setup in setups:
+        classification = sector_lookup.get(setup["symbol"], {})
+        stock_details = stock_details_lookup.get(setup["symbol"], {})
+        tradebook_url = "/tradebook?from_setup=1&" + urlencode(
+            {
+                "symbol": setup["symbol"],
+                "buy_price": setup["entry_price"],
+                "target_price": setup["target_price"] or "",
+                "sector": classification.get("sector", ""),
+                "industry": stock_details.get("industry", ""),
+                "stop_loss": setup["stop_loss"],
+                "investment_amount": setup["total_capital_deployed"] or "",
+            }
+        )
+        stop_percent = (
+            (setup["stop_loss"] - setup["ltp"])
+            / setup["ltp"]
+            * 100
+        )
+        stop_direction = "below" if stop_percent < 0 else "above"
+        stop_class = "negative" if stop_percent < 0 else "positive"
+        stop_change = (
+            f"<small class='plan-change-{stop_class}'>"
+            f"({stop_percent:+.2f}% {stop_direction} LTP)</small>"
+        )
+        if setup["target_move_percent"] is not None:
+            target_percent = setup["target_move_percent"]
+            target_direction = "above" if target_percent >= 0 else "below"
+            target_class = "positive" if target_percent >= 0 else "negative"
+            target_change = (
+                f"<small class='plan-change-{target_class}'>"
+                f"({target_percent:+.2f}% {target_direction} LTP)</small>"
+            )
+        else:
+            target_change = ""
+        deployed_percent = (
+            f"<small class='plan-change-positive'>"
+            f"({setup['capital_deployed_percent']:.2f}% of total capital)</small>"
+            if setup["capital_deployed_percent"] is not None
+            else ""
+        )
+        atr_period = (
+            f"{setup['atr_period_days']}-day"
+            if setup["atr_period_days"] is not None
+            else "period unknown"
+        )
+        position_size = (
+            f"{setup['position_size_shares']:,} shares"
+            if setup["position_size_shares"] is not None
+            else "—"
+        )
+        atr_detail = (
+            f"<small class='setup-atr-period'>{html.escape(atr_period)}</small>"
+        )
+        saved_metrics = (
+            ("Entry Price", format_setup_money(setup["entry_price"]), ""),
+            ("LTP", format_setup_money(setup["ltp"]), ""),
+            ("ATR", format_setup_money(setup["atr"]), atr_detail),
+            ("Risk per Share · 1R", format_setup_money(setup["risk_per_share"]), ""),
+            ("Reward per Share · 2R", format_setup_money(setup["reward_per_share"]), ""),
+            ("Stop-Loss Price", format_setup_money(setup["stop_loss"]), stop_change),
+            ("Expected Target · 2:1", format_setup_money(setup["target_price"]), target_change),
+            ("Total Account Capital", format_setup_money(setup["account_capital"]), ""),
+            ("Max Account Risk", format_setup_money(setup["max_account_risk"]), ""),
+            ("Actual Rupee Risk", format_setup_money(setup["actual_rupee_risk"]), ""),
+            ("Expected Profit", format_setup_money(setup["expected_profit"]), ""),
+            ("Position Size", position_size, ""),
+            (
+                "Total Capital Deployed",
+                format_setup_money(setup["total_capital_deployed"]),
+                deployed_percent,
+            ),
+        )
+        metrics_html = "".join(
+            "<div class='saved-metric'>"
+            f"<span>{label}</span><strong>{value}</strong>"
+            f"{detail}"
+            "</div>"
+            for label, value, detail in saved_metrics
+        )
+        setup_rows.append(
+            "<article class='saved-setup-card'>"
+            "<header class='saved-setup-header'><div class='saved-setup-identity'>"
+            f"<div class='saved-setup-symbol'>{_render_tradingview_link(setup['symbol'])}</div>"
+            f"<span class='saved-setup-date'>Saved "
+            f"{html.escape(setup['updated_at'].replace('T', ' '))}</span>"
+            "</div><div class='saved-setup-actions'>"
+            "<button class='purchase-button' type='button' "
+            f"data-tradebook-url='{html.escape(tradebook_url, quote=True)}'>"
+            "Record Purchase</button>"
+            "<button class='delete-button' type='button' "
+            f"data-symbol='{html.escape(setup['symbol'], quote=True)}'>Delete</button>"
+            "<span class='delete-status' aria-live='polite'></span>"
+            "</div></header>"
+            f"<div class='saved-metrics-grid'>{metrics_html}</div>"
+            "</article>"
+        )
+    setup_rows = "".join(setup_rows)
     shortlist_options = "".join(
         f"<option value='{html.escape(symbol, quote=True)}'></option>"
         for symbol in shortlisted_symbols
@@ -3718,7 +4124,7 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
   gap:12px; margin-bottom:15px; }}
 .section-heading h2 {{ margin:0; font-size:18px; }}
 .section-heading p {{ margin:3px 0 0; color:var(--muted); font-size:12px; }}
-.setup-form {{ display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:13px; }}
+.setup-form {{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:13px; }}
 .field {{ display:flex; flex-direction:column; gap:5px; min-width:0; }}
 .field label {{ color:#526078; font-size:11px; font-weight:750; }}
 .field input {{ width:100%; min-height:42px; padding:9px 11px;
@@ -3726,23 +4132,6 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
   color:var(--ink); background:#fcfdff; font:inherit; font-size:13px; }}
 .field input:focus {{ border-color:#9289ed; box-shadow:0 0 0 3px #7569ed1c; }}
 .field small {{ color:#8992a6; font-size:10px; }}
-.stop-control {{ display:flex; min-height:46px; align-items:center; overflow:hidden;
-  border:1px solid #dfe4ed; border-radius:10px;
-  background:linear-gradient(135deg,#fff 0%,#fbfcff 100%);
-  box-shadow:0 2px 5px #25334b08;
-  transition:border-color .16s ease,box-shadow .16s ease; }}
-.stop-control:focus-within {{ border-color:#9289ed;
-  box-shadow:0 0 0 3px #7569ed1c,0 3px 9px #25334b0c; }}
-.field .stop-control input {{ width:0; min-width:0; min-height:44px; flex:1;
-  padding:9px 10px 9px 12px; border:0; border-radius:0; outline:0;
-  background:transparent; box-shadow:none; font-variant-numeric:tabular-nums; }}
-.field .stop-control input:focus {{ border:0; box-shadow:none; }}
-.stop-distance {{ display:grid; min-width:91px; min-height:27px; flex:none;
-  place-items:center; padding:0 10px; border-left:1px solid #dfe4ed;
-  color:#32734a; font-size:12px; font-weight:850;
-  font-variant-numeric:tabular-nums; letter-spacing:.1px; white-space:nowrap; }}
-.stop-distance.above {{ color:#b33d45; }}
-.stop-distance.neutral {{ color:#8992a6; }}
 .form-actions {{ display:flex; align-items:center; gap:12px; grid-column:1/-1; }}
 .save-button {{ min-height:42px; padding:0 18px; border:0; border-radius:9px;
   color:#18243a; background:var(--mint); font:inherit; font-size:12px;
@@ -3752,136 +4141,218 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
 .form-status {{ color:#32734a; font-size:12px; }}
 .form-status.error {{ color:#b33d45; }}
 .saved-card {{ margin-top:20px; }}
-.saved-table-wrap {{ overflow-x:auto; }}
-.saved-table {{ width:100%; min-width:720px; border-collapse:collapse; text-align:left; }}
-.saved-table th {{ padding:11px 13px; color:#758198; background:#f7f8fb;
-  font-size:10px; font-weight:800; letter-spacing:.5px; text-transform:uppercase; }}
-.saved-table td {{ padding:12px 13px; border-top:1px solid #edf0f5;
-  color:#39465c; font-size:12px; }}
-.saved-table tbody tr:hover {{ background:#fafbfe; }}
-.setup-symbol {{ font-weight:800; }}
+.saved-setups-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(520px,1fr));
+  gap:13px; }}
+.saved-setup-card {{ min-width:0; overflow:hidden; border:1px solid #e2e7f0;
+  border-radius:13px; background:#fff; box-shadow:0 4px 14px #25334b08; }}
+.saved-setup-header {{ display:flex; justify-content:space-between; align-items:center;
+  gap:12px; padding:12px 14px; border-bottom:1px solid #e9edf4; background:#f8f9fc; }}
+.saved-setup-identity {{ min-width:0; }}
+.saved-setup-symbol {{ color:#293750; font-size:14px; font-weight:850; }}
+.saved-setup-symbol a {{ text-decoration:none; }}
+.saved-setup-symbol a:hover {{ color:#5148b5; text-decoration:underline; }}
+.saved-setup-date {{ display:block; margin-top:3px; color:#8992a6; font-size:9px; }}
+.saved-setup-actions {{ display:flex; align-items:center; gap:8px; flex:none; }}
+.purchase-button {{ min-height:32px; padding:0 10px; border:0; border-radius:7px;
+  color:#18243a; background:var(--mint); font:inherit; font-size:10px;
+  font-weight:850; cursor:pointer; white-space:nowrap; }}
+.purchase-button:hover {{ background:#b9ea59; }}
+.saved-metrics-grid {{ display:grid; grid-template-columns:repeat(4,minmax(0,1fr));
+  gap:8px; padding:12px; }}
+.saved-metric {{ min-width:0; padding:9px; border:1px solid #edf0f5;
+  border-radius:8px; background:#fcfdff; }}
+.saved-metric>span {{ display:block; min-height:25px; margin-bottom:4px;
+  color:#758198; font-size:9px; font-weight:750; }}
+.saved-metric>strong {{ display:block; overflow-wrap:anywhere; color:#293750;
+  font-size:12px; line-height:1.35; }}
+.saved-metric small {{ display:block; margin-top:3px; color:#8992a6; font-size:9px; }}
+.calc-panel {{ grid-column:1/-1; padding:15px; border:1px solid #e1e6ef;
+  border-radius:12px; background:#f8f9fc; }}
+.calc-heading {{ margin:0 0 11px; color:#526078; font-size:11px;
+  font-weight:800; letter-spacing:.5px; text-transform:uppercase; }}
+.calc-grid {{ display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:9px; }}
+.calc-metric {{ min-width:0; padding:11px; border:1px solid #e7ebf1;
+  border-radius:9px; background:white; }}
+.calc-metric>span,.calc-metric>label {{ display:block; min-height:29px; margin-bottom:5px;
+  color:#758198; font-size:10px; font-weight:750; }}
+.calc-metric strong {{ display:block; overflow-wrap:anywhere; color:#293750;
+  font-size:14px; line-height:1.35; }}
+.calc-metric input {{ width:100%; min-height:38px; padding:7px 9px;
+  border:1px solid #dfe4ed; border-radius:7px; outline:none;
+  color:#293750; background:#fff; font:inherit; font-size:14px; font-weight:800; }}
+.calc-metric input:focus {{ border-color:#9289ed; box-shadow:0 0 0 3px #7569ed1c; }}
+.calc-metric small {{ display:block; margin-top:3px; color:#8992a6; font-size:9px; }}
+.calc-metric small.plan-change-negative,.saved-metric small.plan-change-negative {{
+  color:#b33d45; font-weight:800; }}
+.calc-metric small.plan-change-positive,.saved-metric small.plan-change-positive {{
+  color:#287545; font-weight:800; }}
+.delete-button {{ padding:6px 9px; border:1px solid #f0c9cc; border-radius:7px;
+  color:#a8323c; background:#fff7f7; font:inherit; font-size:10px;
+  font-weight:800; cursor:pointer; }}
+.delete-button:hover {{ border-color:#df9da2; background:#fff0f0; }}
+.delete-button:disabled {{ cursor:wait; opacity:.65; }}
+.delete-status {{ display:block; margin-top:4px; color:#b33d45; font-size:10px; }}
+.delete-status:empty {{ display:none; }}
+.setup-atr-period {{ display:block; color:#8992a6; font-size:9px; }}
 .copy-symbol-control {{ white-space:nowrap; }}
 .empty-state {{ margin:0; padding:24px 14px; border:1px dashed #dfe4ed;
   border-radius:11px; color:var(--muted); text-align:center; font-size:13px; }}
 {SYMBOL_COPY_CSS}
-@media(max-width:820px) {{ .setup-form {{ grid-template-columns:repeat(2,minmax(0,1fr)); }} }}
-@media(max-width:560px) {{
+@media(max-width:820px) {{
+  .setup-form {{ grid-template-columns:repeat(2,minmax(0,1fr)); }}
+  .calc-grid {{ grid-template-columns:repeat(3,minmax(0,1fr)); }}
+  .saved-metrics-grid {{ grid-template-columns:repeat(3,minmax(0,1fr)); }}
+}}
+@media(max-width:620px) {{
   .setup-shell {{ padding-top:18px; }}
   .setup-hero {{ align-items:flex-start; flex-direction:column; }}
   .hero-stat {{ min-width:0; }}
   .setup-form {{ grid-template-columns:1fr; }}
+  .calc-grid {{ grid-template-columns:repeat(2,minmax(0,1fr)); }}
+  .saved-setups-grid {{ grid-template-columns:1fr; }}
+  .saved-metrics-grid {{ grid-template-columns:repeat(2,minmax(0,1fr)); }}
+  .saved-setup-header {{ align-items:flex-start; }}
 }}
 </style></head><body><main class="setup-shell">
 {_render_primary_navigation("setups")}
 <section class="setup-hero"><div><div class="eyebrow">PLAN YOUR NEXT MOVE</div>
 <h1>Stock Setup Planner</h1>
-<p>Keep shortlisted stocks’ entry price, ATR, and stop loss together.
-Choose an existing Shortlist symbol or enter a new one. Saving a symbol again updates its setup.</p>
+<p>Plan a trade from the latest price and 22-day ATR. Choose an existing Shortlist symbol
+or enter a new one; saving a symbol again updates its setup.</p>
 </div><div class="hero-stat"><strong>{len(setups)}</strong><span>Saved setups</span></div></section>
 <section class="setup-card" aria-labelledby="setup-form-heading">
 <div class="section-heading"><div><h2 id="setup-form-heading">Add or update a setup</h2>
-<p>One setup per symbol. All prices and ATR values must be positive.</p></div></div>
+<p>Trend plan: 3 × ATR stop, 2:1 target, and 1% account-risk sizing.</p></div></div>
 <form class="setup-form" id="setup-form">
 <div class="field"><label for="setup-symbol">Stock symbol</label>
 <input id="setup-symbol" name="symbol" list="shortlist-symbols" maxlength="40"
 autocomplete="off" placeholder="e.g. INFY" required>
 <datalist id="shortlist-symbols">{shortlist_options}</datalist></div>
-<div class="field"><label for="entry-price">Entry price (₹)</label>
-<input id="entry-price" name="entry_price" type="number" min="0.00000001"
-step="any" inputmode="decimal" placeholder="Latest price by default" required>
-<small>Defaults to the latest available price; editable.</small></div>
-<div class="field"><label for="setup-atr">ATR (₹)</label>
-<input id="setup-atr" name="atr" type="number" min="0.00000001"
-step="any" inputmode="decimal" placeholder="Calculated from daily bars" required>
-<small>14-day Wilder ATR; editable.</small></div>
-<div class="field"><label for="setup-stop-loss">Stop loss (₹)</label>
-<div class="stop-control">
-<input id="setup-stop-loss" name="stop_loss" type="number" min="0.00000001"
-step="any" inputmode="decimal" placeholder="Entry price − 2 × ATR" required>
-<output id="stop-distance" class="stop-distance neutral"
-aria-label="Stop loss percentage relative to latest available price"
-title="Stop loss percentage relative to latest available price">—</output></div>
-<small>Suggested: entry price − 2 × ATR; editable.</small>
-<small id="market-data-source">Latest available price from Yahoo Finance may be delayed.</small></div>
+<div class="field"><label for="account-capital">Total account capital (₹)</label>
+<input id="account-capital" name="account_capital" type="number" min="0.01"
+step="any" inputmode="decimal" placeholder="Enter your total capital" required>
+<small>Maximum account risk is calculated as 1% of this amount.</small></div>
+<section class="calc-panel" aria-label="Trade plan calculations">
+<h3 class="calc-heading">3× ATR trend plan · 22-day Wilder ATR</h3>
+<div class="calc-grid">
+<div class="calc-metric"><label for="entry-price">Entry Price · LTP (editable)</label>
+<input id="entry-price" name="entry_price" type="number" min="0.01" step="any"
+inputmode="decimal" aria-label="Entry price, prefilled from LTP and editable" required>
+<small id="market-data-source">LTP loads after selecting a symbol.</small></div>
+<div class="calc-metric"><span>Risk per Share · 1R (3 × ATR)</span>
+<strong id="metric-risk">—</strong></div>
+<div class="calc-metric"><span>Reward per Share · 2R</span>
+<strong id="metric-reward">—</strong></div>
+<div class="calc-metric"><span>Stop-Loss Price (Entry − 1R)</span>
+<strong id="metric-stop">—</strong><small id="metric-stop-percent" class="plan-change-negative"></small></div>
+<div class="calc-metric"><span>Expected Target Price · 2:1</span>
+<strong id="metric-target">—</strong><small id="metric-target-percent" class="plan-change-positive"></small></div>
+<div class="calc-metric"><span>Max Account Risk · Capital × 1%</span>
+<strong id="metric-max-risk">—</strong></div>
+<div class="calc-metric"><span>Actual Rupee Risk · Shares × 1R</span>
+<strong id="metric-actual-risk">—</strong></div>
+<div class="calc-metric"><span>Expected Profit at 2:1 Target</span>
+<strong id="metric-profit">—</strong></div>
+<div class="calc-metric"><span>Position Size · Max Risk ÷ 1R</span>
+<strong id="metric-position-size">—</strong></div>
+<div class="calc-metric"><span>Total Capital Deployed</span>
+<strong id="metric-capital-deployed">—</strong>
+<small id="metric-capital-percent" class="plan-change-positive">—</small></div>
+</div></section>
 <div class="form-actions"><button class="save-button" id="save-button" type="submit">
 Save setup</button><span class="form-status" id="form-status" aria-live="polite"></span></div>
 </form></section>
 <section class="saved-card" aria-labelledby="saved-setups-heading">
 <div class="section-heading"><div><h2 id="saved-setups-heading">Saved setups</h2>
-<p>Saved in the <strong>{STOCK_SETUPS_SHEET_NAME}</strong> worksheet of the master-data workbook.</p>
+<p>The full plan, including account risk, share size, deployed capital, and target metrics,
+is saved in the <strong>{STOCK_SETUPS_SHEET_NAME}</strong> worksheet.</p>
 </div></div>
-{empty_state}<div class="saved-table-wrap"{table_hidden}>
-<table class="saved-table"><thead><tr><th scope="col">Symbol</th>
-<th scope="col">Entry price</th><th scope="col">ATR</th>
-<th scope="col">Stop loss</th><th scope="col">Last updated</th></tr></thead>
-<tbody>{setup_rows}</tbody></table></div></section>
+{empty_state}<div class="saved-setups-grid"{table_hidden}>{setup_rows}</div></section>
 </main><script>
 const symbolInput = document.getElementById("setup-symbol");
-const entryInput = document.getElementById("entry-price");
-const atrInput = document.getElementById("setup-atr");
-const stopInput = document.getElementById("setup-stop-loss");
-const stopDistance = document.getElementById("stop-distance");
+const capitalInput = document.getElementById("account-capital");
+const entryPriceInput = document.getElementById("entry-price");
 const marketDataSource = document.getElementById("market-data-source");
 const lookupStatus = document.getElementById("form-status");
 let latestPrice = null;
+let latestAtr = null;
 let lastLoadedSymbol = "";
-let entryWasEdited = false;
-let stopWasEdited = false;
+let entryPriceWasEdited = false;
 let lookupSequence = 0;
 let lookupTimer = null;
 
-function updateStopDistance() {{
-  const stop = Number(stopInput.value);
-  if (!Number.isFinite(latestPrice) || latestPrice <= 0
-      || !Number.isFinite(stop) || stop <= 0) {{
-    stopDistance.textContent = "—";
-    stopDistance.classList.remove("above");
-    stopDistance.classList.add("neutral");
-    stopDistance.title = "Percentage appears after market data loads.";
+const formatRupees = value => `₹${{value.toLocaleString("en-IN", {{
+  minimumFractionDigits: 2, maximumFractionDigits: 2
+}})}}`;
+const displayMetric = (id, value) => {{
+  document.getElementById(id).textContent = value;
+}};
+
+function updateCalculations() {{
+  const capital = Number(capitalInput.value);
+  const entryPrice = Number(entryPriceInput.value);
+  const hasCapital = Number.isFinite(capital) && capital > 0;
+  const hasMarketData = Number.isFinite(latestPrice) && latestPrice > 0
+    && Number.isFinite(latestAtr) && latestAtr > 0
+    && Number.isFinite(entryPrice) && entryPrice > 0;
+  const maxRisk = hasCapital ? capital * 0.01 : null;
+  displayMetric("metric-max-risk", maxRisk === null ? "—" : formatRupees(maxRisk));
+  if (!hasMarketData) {{
+    for (const id of ["metric-risk", "metric-stop", "metric-reward",
+      "metric-target", "metric-position-size", "metric-capital-deployed",
+      "metric-actual-risk", "metric-profit"]) displayMetric(id, "—");
+    displayMetric("metric-stop-percent", "");
+    displayMetric("metric-target-percent", "");
+    displayMetric("metric-capital-percent", "—");
     return;
   }}
-  const percent = ((stop - latestPrice) / latestPrice) * 100;
-  if (percent < 0) {{
-    stopDistance.textContent = `-${{Math.abs(percent).toFixed(2)}}%`;
-    stopDistance.classList.remove("above", "neutral");
-    stopDistance.title = `${{Math.abs(percent).toFixed(2)}}% below latest available price`;
-  }} else if (percent > 0) {{
-    stopDistance.textContent = `+${{percent.toFixed(2)}}%`;
-    stopDistance.classList.remove("neutral");
-    stopDistance.classList.add("above");
-    stopDistance.title = `${{percent.toFixed(2)}}% above latest available price`;
-  }} else {{
-    stopDistance.textContent = "0.00%";
-    stopDistance.classList.remove("above", "neutral");
-    stopDistance.title = "At the latest available price";
-  }}
-}}
 
-function updateRecommendedStop() {{
-  const entry = Number(entryInput.value);
-  const atr = Number(atrInput.value);
-  const suggestedStop = entry - (2 * atr);
-  if (!stopWasEdited && Number.isFinite(suggestedStop) && suggestedStop > 0) {{
-    stopInput.value = suggestedStop.toFixed(2);
-  }} else if (!stopWasEdited && entry > 0 && atr > 0) {{
-    stopInput.value = "";
-    lookupStatus.textContent = "2 × ATR is larger than entry; enter a positive stop manually.";
-    lookupStatus.classList.add("error");
-  }}
-  updateStopDistance();
+  const risk = 3 * latestAtr;
+  const stop = entryPrice - risk;
+  const reward = 2 * risk;
+  const target = entryPrice + reward;
+  const targetPercent = ((target - latestPrice) / latestPrice) * 100;
+  const stopPercent = ((stop - latestPrice) / latestPrice) * 100;
+  const stopDirection = stopPercent < 0 ? "below" : "above";
+  const targetDirection = targetPercent < 0 ? "below" : "above";
+  const shares = hasCapital && stop > 0 ? Math.floor(maxRisk / risk) : 0;
+  const deployed = shares * entryPrice;
+  const actualRisk = shares * risk;
+  const expectedProfit = shares * reward;
+  displayMetric("metric-risk", formatRupees(risk));
+  displayMetric("metric-stop", stop > 0 ? formatRupees(stop) : "Invalid (≤ ₹0)");
+  displayMetric("metric-stop-percent", stop > 0
+    ? `(${{stopPercent > 0 ? "+" : ""}}${{stopPercent.toFixed(2)}}% ${{stopDirection}} LTP)` : "");
+  displayMetric("metric-reward", formatRupees(reward));
+  displayMetric("metric-target", formatRupees(target));
+  displayMetric("metric-target-percent",
+    `(${{targetPercent >= 0 ? "+" : ""}}${{targetPercent.toFixed(2)}}% ${{targetDirection}} LTP)`);
+  document.getElementById("metric-target-percent").classList.toggle(
+    "plan-change-positive", targetPercent >= 0
+  );
+  document.getElementById("metric-target-percent").classList.toggle(
+    "plan-change-negative", targetPercent < 0
+  );
+  displayMetric("metric-position-size", hasCapital ? `${{shares.toLocaleString("en-IN")}} shares` : "—");
+  displayMetric("metric-capital-deployed", hasCapital ? formatRupees(deployed) : "—");
+  displayMetric("metric-capital-percent", hasCapital
+    ? `(${{((deployed / capital) * 100).toFixed(2)}}% of total capital)` : "—");
+  displayMetric("metric-actual-risk", hasCapital ? formatRupees(actualRisk) : "—");
+  displayMetric("metric-profit", hasCapital ? formatRupees(expectedProfit) : "—");
 }}
 
 async function loadMarketData() {{
   const symbol = symbolInput.value.trim().toUpperCase();
   if (!symbol) return;
   if (symbol !== lastLoadedSymbol) {{
-    entryWasEdited = false;
-    stopWasEdited = false;
     latestPrice = null;
-    updateStopDistance();
+    latestAtr = null;
+    entryPriceWasEdited = false;
+    entryPriceInput.value = "";
+    updateCalculations();
   }}
   const sequence = ++lookupSequence;
-  lookupStatus.textContent = "Loading ATR and latest price...";
+  lookupStatus.textContent = "Loading 22-day ATR and latest price...";
   lookupStatus.classList.remove("error");
   try {{
     const response = await fetch(
@@ -3894,15 +4365,26 @@ async function loadMarketData() {{
     if (!Number.isFinite(latestPrice) || latestPrice <= 0) {{
       throw new Error("The latest price returned for this symbol is invalid.");
     }}
-    if (!entryWasEdited) entryInput.value = latestPrice.toFixed(2);
-    atrInput.value = Number(result.atr).toFixed(2);
+    latestAtr = Number(result.atr);
+    if (!Number.isFinite(latestAtr) || latestAtr <= 0) {{
+      throw new Error("The 22-day ATR returned for this symbol is invalid.");
+    }}
+    if (!entryPriceWasEdited) entryPriceInput.value = latestPrice.toFixed(2);
     lastLoadedSymbol = symbol;
-    updateRecommendedStop();
+    updateCalculations();
     marketDataSource.textContent =
-      `${{result.price_source}} · as of ${{result.price_as_of}}. Price may be delayed.`;
-    lookupStatus.textContent = "Market data loaded. Review the suggested stop.";
+      `LTP ${{formatRupees(latestPrice)}} · ${{result.price_source}} · as of ${{result.price_as_of}}. Price may be delayed.`;
+    lookupStatus.textContent = "Market data loaded. Review the calculated trade plan.";
+    if (Number(entryPriceInput.value) - (3 * latestAtr) <= 0) {{
+      lookupStatus.textContent =
+        "3 × ATR is greater than or equal to the entry price; no positive stop is available.";
+      lookupStatus.classList.add("error");
+    }}
   }} catch (error) {{
     if (sequence !== lookupSequence) return;
+    latestPrice = null;
+    latestAtr = null;
+    updateCalculations();
     lookupStatus.textContent = error.message || "Market data could not be loaded.";
     lookupStatus.classList.add("error");
     marketDataSource.textContent = "Check the symbol or try again later.";
@@ -3911,20 +4393,23 @@ async function loadMarketData() {{
 
 symbolInput.addEventListener("input", () => {{
   window.clearTimeout(lookupTimer);
+  if (symbolInput.value.trim().toUpperCase() !== lastLoadedSymbol) {{
+    latestPrice = null;
+    latestAtr = null;
+    entryPriceWasEdited = false;
+    entryPriceInput.value = "";
+    updateCalculations();
+  }}
   lookupTimer = window.setTimeout(loadMarketData, 600);
 }});
 symbolInput.addEventListener("change", () => {{
   window.clearTimeout(lookupTimer);
   loadMarketData();
 }});
-entryInput.addEventListener("input", () => {{
-  entryWasEdited = true;
-  updateRecommendedStop();
-}});
-atrInput.addEventListener("input", updateRecommendedStop);
-stopInput.addEventListener("input", () => {{
-  stopWasEdited = true;
-  updateStopDistance();
+capitalInput.addEventListener("input", updateCalculations);
+entryPriceInput.addEventListener("input", () => {{
+  entryPriceWasEdited = true;
+  updateCalculations();
 }});
 
 document.getElementById("setup-form").addEventListener("submit", async (event) => {{
@@ -3935,6 +4420,27 @@ document.getElementById("setup-form").addEventListener("submit", async (event) =
   const formData = new FormData(form);
   status.textContent = "";
   status.classList.remove("error");
+  const capital = Number(capitalInput.value);
+  const entryPrice = Number(entryPriceInput.value);
+  if (!latestPrice || !latestAtr || !Number.isFinite(entryPrice) || entryPrice <= 0
+      || !Number.isFinite(capital) || capital <= 0) {{
+    status.textContent =
+      "Load market data, enter a valid entry price, and provide total account capital.";
+    status.classList.add("error");
+    return;
+  }}
+  const stopLoss = entryPrice - (3 * latestAtr);
+  if (stopLoss <= 0) {{
+    status.textContent =
+      "3 × ATR is greater than or equal to the entry price; no positive stop is available.";
+    status.classList.add("error");
+    return;
+  }}
+  if (Math.floor((capital * 0.01) / (3 * latestAtr)) < 1) {{
+    status.textContent = "The 1% risk budget is too small to buy one share at this stop distance.";
+    status.classList.add("error");
+    return;
+  }}
   saveButton.disabled = true;
   try {{
     const response = await fetch("/api/stock-setups", {{
@@ -3942,16 +4448,19 @@ document.getElementById("setup-form").addEventListener("submit", async (event) =
       headers: {{ "Content-Type": "application/json" }},
       body: JSON.stringify({{
         symbol: formData.get("symbol"),
-        entry_price: Number(formData.get("entry_price")),
-        atr: Number(formData.get("atr")),
-        stop_loss: Number(formData.get("stop_loss"))
+        entry_price: entryPrice,
+        atr: latestAtr,
+        account_capital: capital,
+        ltp: latestPrice
       }})
     }});
     const result = await response.json();
     if (!response.ok) {{
       throw new Error(result.detail || "Could not save this setup.");
     }}
-    status.textContent = result.updated ? "Setup updated." : "Setup saved.";
+    status.textContent = result.updated
+      ? "Setup and full trade plan updated."
+      : "Setup and full trade plan saved.";
     window.setTimeout(() => window.location.reload(), 650);
   }} catch (error) {{
     status.textContent = error.message || "Could not save this setup.";
@@ -3959,6 +4468,45 @@ document.getElementById("setup-form").addEventListener("submit", async (event) =
     saveButton.disabled = false;
   }}
 }});
+
+for (const button of document.querySelectorAll(".delete-button")) {{
+  button.addEventListener("click", async () => {{
+    const symbol = button.dataset.symbol;
+    if (!window.confirm(`Delete the saved setup for ${{symbol}}?`)) return;
+    const status = button.nextElementSibling;
+    button.disabled = true;
+    status.textContent = "Deleting...";
+    try {{
+      const response = await fetch(
+        `/api/stock-setups?symbol=${{encodeURIComponent(symbol)}}`,
+        {{ method: "DELETE" }}
+      );
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || "Could not delete this setup.");
+      window.location.reload();
+    }} catch (error) {{
+      status.textContent = error.message || "Could not delete this setup.";
+      button.disabled = false;
+    }}
+  }});
+}}
+
+for (const button of document.querySelectorAll(".purchase-button")) {{
+  button.addEventListener("click", () => {{
+    const now = new Date();
+    const buyDate = [
+      now.getFullYear(),
+      String(now.getMonth() + 1).padStart(2, "0"),
+      String(now.getDate()).padStart(2, "0")
+    ].join("-");
+    const destination = new URL(
+      button.dataset.tradebookUrl, window.location.origin
+    );
+    destination.searchParams.set("buy_date", buyDate);
+    button.disabled = true;
+    window.location.assign(destination.href);
+  }});
+}}
 </script>{SYMBOL_COPY_SCRIPT}</body></html>"""
     )
 
@@ -3971,12 +4519,33 @@ def create_stock_setup(setup: StockSetupCreate) -> dict[str, Any]:
     for value, label in (
         (setup.entry_price, "Entry price"),
         (setup.atr, "ATR"),
-        (setup.stop_loss, "Stop loss"),
+        (setup.account_capital, "Total account capital"),
+        (setup.ltp, "Latest market price"),
     ):
         if not math.isfinite(value):
             raise HTTPException(
                 status_code=422, detail=f"{label} must be a finite number."
             )
+    if setup.entry_price - (3 * setup.atr) <= 0:
+        raise HTTPException(
+            status_code=422,
+            detail="3 × ATR must be less than the entry price to produce a positive stop loss.",
+        )
+    risk_per_share = 3 * setup.atr
+    max_account_risk = setup.account_capital * 0.01
+    fractional_position_size = max_account_risk / risk_per_share
+    if not math.isfinite(fractional_position_size):
+        raise HTTPException(
+            status_code=422, detail="The calculated position size is not finite."
+        )
+    if math.floor(fractional_position_size) < 1:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "The 1% account-risk budget is too small to buy one share at the "
+                "3 × ATR stop distance."
+            ),
+        )
     try:
         return save_stock_setup(setup)
     except (OSError, ValueError) as exc:
@@ -3985,9 +4554,29 @@ def create_stock_setup(setup: StockSetupCreate) -> dict[str, Any]:
         ) from exc
 
 
+@app.delete("/api/stock-setups")
+def remove_stock_setup(symbol: str) -> dict[str, Any]:
+    """Delete one saved setup by symbol."""
+    if not symbol.strip():
+        raise HTTPException(status_code=422, detail="A stock symbol is required.")
+    if len(symbol.strip()) > 40:
+        raise HTTPException(
+            status_code=422, detail="Stock symbols must be 40 characters or fewer."
+        )
+    try:
+        removed = delete_stock_setup(symbol)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Could not delete the stock setup: {exc}"
+        ) from exc
+    if not removed:
+        raise HTTPException(status_code=404, detail="Stock setup not found.")
+    return {"symbol": symbol.strip().upper(), "deleted": True}
+
+
 @app.get("/api/stock-setups/market-data")
 def stock_setup_market_data(symbol: str) -> dict[str, Any]:
-    """Return the latest available price and 14-day ATR for an NSE symbol."""
+    """Return the latest available price and 22-day ATR for an NSE symbol."""
     try:
         return fetch_stock_setup_market_data(symbol)
     except ValueError as exc:
