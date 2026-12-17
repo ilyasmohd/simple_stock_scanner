@@ -4360,9 +4360,10 @@ def stock_setups_page() -> HTMLResponse:
             '<button class="stop-option" type="button" '
             'data-stop-option="configuredAtr" disabled>'
             f'<span class="stop-option-label">Configured {settings.atr_multiplier:g} × ATR</span>'
+            '<span class="stop-option-values">'
             '<strong id="stop-option-price-configuredAtr">—</strong>'
-            '<small class="stop-option-loss" '
-            'id="stop-option-loss-configuredAtr">—</small></button>'
+            '<small class="stop-option-loss" title="Percent below entry" '
+            'id="stop-option-loss-configuredAtr">—</small></span></button>'
         )
     )
     return HTMLResponse(
@@ -4400,8 +4401,9 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
   gap:12px; margin-bottom:15px; }}
 .section-heading h2 {{ margin:0; font-size:18px; }}
 .section-heading p {{ margin:3px 0 0; color:var(--muted); font-size:12px; }}
-.setup-form {{ display:flex; flex-direction:column; gap:9px; }}
-.setup-entry-grid {{ display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:13px; }}
+.setup-form {{ display:flex; flex-direction:column; gap:8px; }}
+.setup-entry-grid {{ display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:13px;
+  padding:10px; border:1px solid #e7ebf1; border-radius:10px; background:#f8f9fc; }}
 .field {{ display:flex; flex-direction:column; gap:5px; min-width:0; }}
 .field label {{ color:#526078; font-size:11px; font-weight:750; }}
 .field input {{ width:100%; min-height:42px; padding:9px 11px;
@@ -4451,7 +4453,7 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
   align-items:stretch; gap:13px; }}
 .stop-options-grid {{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px; }}
 .stop-option {{ display:flex; min-width:0; min-height:88px; flex-direction:column;
-  align-items:flex-start; justify-content:center; gap:4px; padding:12px;
+  align-items:stretch; justify-content:center; gap:4px; padding:10px;
   border:1px solid #e1e6ef; border-radius:10px; color:var(--ink);
   background:white; text-align:left; cursor:pointer; transition:border-color .15s,
   background .15s,transform .15s; }}
@@ -4462,9 +4464,22 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
 .stop-option:focus-visible {{ outline:3px solid #9289ed; outline-offset:2px; }}
 .stop-option-label {{ color:#657188; font-size:10px; font-weight:800; }}
 .stop-option strong {{ color:#293750; font-size:16px; line-height:1.25; }}
-.stop-option-loss {{ min-height:15px; color:#b33d45; font-size:10px; font-weight:850; }}
+.stop-option-values,.metric-value-row {{ display:flex; min-width:0; align-items:baseline;
+  justify-content:space-between; gap:3px; }}
+.stop-option-values strong,.metric-value-row strong {{ flex:none; }}
+.stop-option-values {{ white-space:nowrap; }}
+.stop-option-loss {{ min-height:0; color:#b33d45; font-size:10px; font-weight:850;
+  text-align:right; white-space:nowrap; }}
 .stop-loss-row {{ display:flex; min-width:0; flex-direction:column; justify-content:center;
   gap:13px; }}
+.stop-loss-row .field {{ display:grid; grid-template-columns:minmax(0,1fr) auto;
+  align-items:center; gap:5px 8px; }}
+.stop-loss-row .field label {{ grid-column:1/-1; }}
+.stop-loss-row .field input {{ grid-column:1; min-width:0; }}
+.stop-loss-row .field small {{ grid-column:2; margin:0; color:#b33d45;
+  font-weight:800; white-space:nowrap; }}
+.stop-loss-row .field small.stop-loss-warning {{ grid-column:1/-1; justify-self:end;
+  white-space:normal; }}
 .stop-loss-row input {{ width:100%; min-height:42px; padding:9px 11px;
   border:1px solid #dfe4ed; border-radius:9px; outline:none; color:var(--ink);
   background:#fff; font:inherit; font-size:14px; font-weight:800; }}
@@ -4479,6 +4494,10 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
 .plan-metric strong {{ display:block; overflow-wrap:anywhere; color:#293750;
   font-size:15px; line-height:1.35; }}
 .plan-metric small {{ display:block; margin-top:4px; color:#8992a6; font-size:9px; }}
+.metric-value-row small {{ flex:none; margin:0; text-align:right; white-space:nowrap; }}
+#metric-max-risk-percent,#metric-risk-percent,#metric-actual-risk-total,
+#stop-loss-help {{ color:#b33d45; }}
+#metric-profit-percent,#metric-target-percent,#metric-capital-percent {{ color:#287545; }}
 .stop-loss-warning {{ color:#b33d45 !important; font-weight:850; }}
 .saved-metric small.plan-change-negative {{ color:#b33d45; font-weight:800; }}
 .saved-metric small.plan-change-positive {{ color:#287545; font-weight:800; }}
@@ -4508,13 +4527,12 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
   .setup-card>.section-heading p {{ display:none; }}
   .setup-card>.section-heading h2 {{ font-size:14px; }}
   .setup-form {{ gap:7px; }}
-  .setup-entry-grid {{ gap:6px; }}
+  .setup-entry-grid {{ gap:6px; padding:5px; }}
   .setup-entry-grid .field {{ gap:3px; }}
   .setup-entry-grid .field label {{ font-size:9px; }}
   .setup-entry-grid .field input {{ min-height:34px; padding:5px 6px; font-size:11px; }}
   .setup-entry-grid .field small {{ display:none; }}
   .stop-selection-panel,.calc-panel {{ padding:8px; }}
-  .stop-selection-panel>.section-heading p {{ display:none; }}
   .stop-selection-panel>.section-heading {{ margin-bottom:5px; }}
   .calc-heading {{ margin-bottom:6px; font-size:10px; }}
   .stop-selection-layout {{ grid-template-columns:minmax(0,1.35fr) minmax(112px,.9fr); gap:7px; }}
@@ -4546,7 +4564,8 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
   .hero-stat strong {{ font-size:20px; }}
   .setup-card {{ padding:11px; }}
   .section-heading {{ margin-bottom:8px; }}
-  .setup-form {{ gap:7px; }}
+  .setup-form {{ gap:6px; }}
+  .setup-entry-grid {{ padding:7px; }}
   .field input {{ min-height:35px; padding:6px 8px; }}
   .stop-selection-panel,.calc-panel {{ padding:9px; }}
   .calc-heading {{ margin-bottom:6px; }}
@@ -4565,7 +4584,49 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
 }}
 @media(max-height:680px) {{
   .setup-hero {{ display:none; }}
-  .setup-shell {{ padding-top:4px; }}
+  .setup-shell {{ padding-top:4px; padding-bottom:8px; }}
+  .site-header {{ top:3px; flex-direction:row; align-items:center; gap:5px;
+    padding:5px 7px; border-radius:11px; }}
+  .site-brand {{ gap:0; }}
+  .site-brand-mark {{ width:26px; height:26px; border-radius:8px; }}
+  .site-brand-copy {{ display:none; }}
+  .site-navigation {{ flex:1; flex-wrap:nowrap; justify-content:flex-start;
+    min-width:0; gap:2px; overflow-x:auto; padding:2px; scrollbar-width:none; }}
+  .site-navigation::-webkit-scrollbar {{ display:none; }}
+  .site-nav-link,.site-nav-refresh {{ flex:none; min-height:25px; padding:0 5px;
+    font-size:8px; }}
+  .setup-card {{ padding:7px; }}
+  .setup-card>.section-heading p {{ display:none; }}
+  .setup-card>.section-heading h2 {{ font-size:14px; }}
+  .setup-form {{ gap:4px; }}
+  .setup-entry-grid {{ gap:4px; padding:5px; }}
+  .setup-entry-grid .field {{ gap:2px; }}
+  .setup-entry-grid .field label {{ font-size:8px; }}
+  .setup-entry-grid .field input {{ min-height:29px; padding:4px; font-size:10px; }}
+  .setup-entry-grid .field small {{ display:none; }}
+  .stop-selection-panel,.calc-panel {{ padding:5px; }}
+  .calc-heading {{ margin-bottom:4px; font-size:9px; }}
+  .stop-selection-layout {{ gap:5px; }}
+  .stop-options-grid {{ gap:3px; }}
+  .stop-option {{ min-height:42px; gap:1px; padding:4px; }}
+  .stop-option-label,.stop-option-loss {{ font-size:7px; }}
+  .stop-option strong {{ font-size:10px; }}
+  .stop-option-loss {{ min-height:9px; }}
+  .stop-loss-row {{ gap:4px; }}
+  .stop-loss-row .field {{ grid-template-columns:minmax(0,1fr) auto; gap:3px 4px; }}
+  .stop-loss-row .field label {{ font-size:8px; }}
+  .stop-loss-row .field small {{ font-size:7px; }}
+  .stop-loss-row .field small.stop-loss-warning {{ justify-self:start; }}
+  .stop-loss-row input {{ min-height:29px; padding:4px; font-size:10px; }}
+  .summary-grid {{ grid-template-columns:repeat(4,minmax(0,1fr)); gap:3px; }}
+  .position-grid {{ gap:4px; }}
+  .plan-metric {{ padding:4px; }}
+  .plan-metric>span {{ min-height:17px; margin-bottom:2px; font-size:7px; line-height:1.1; }}
+  .plan-metric strong {{ font-size:8px; }}
+  .plan-metric small {{ margin-top:1px; font-size:6px; }}
+  .metric-value-row {{ gap:1px; }}
+  .save-button {{ min-height:28px; padding:0 12px; font-size:10px; }}
+  .form-status {{ font-size:9px; }}
 }}
 </style></head><body><main class="setup-shell">
 {_render_primary_navigation("setups")}
@@ -4595,34 +4656,37 @@ inputmode="decimal" aria-label="Entry price, prefilled from LTP and editable" re
 <small id="market-data-source">LTP loads after selecting a symbol.</small></div>
 </div>
 <section class="stop-selection-panel" aria-labelledby="stop-selection-heading">
-<div class="section-heading"><div><h3 class="calc-heading" id="stop-selection-heading">
-Stop-loss reference</h3><p>Choose a level to fill the stop price. Red values show the stop distance below entry.</p>
-</div></div>
+<div class="section-heading"><h3 class="calc-heading" id="stop-selection-heading">
+Stop-loss reference</h3></div>
 <div class="stop-selection-layout">
 <div class="stop-options-grid">
 <button class="stop-option" type="button" data-stop-option="ema10" disabled>
 <span class="stop-option-label">10EMA</span>
+<span class="stop-option-values">
 <strong id="stop-option-price-ema10">—</strong>
-<small class="stop-option-loss" id="stop-option-loss-ema10">—</small></button>
+<small class="stop-option-loss" title="Percent below entry" id="stop-option-loss-ema10">—</small></span></button>
 <button class="stop-option" type="button" data-stop-option="ema20" disabled>
 <span class="stop-option-label">20EMA</span>
+<span class="stop-option-values">
 <strong id="stop-option-price-ema20">—</strong>
-<small class="stop-option-loss" id="stop-option-loss-ema20">—</small></button>
+<small class="stop-option-loss" title="Percent below entry" id="stop-option-loss-ema20">—</small></span></button>
 <button class="stop-option" type="button" data-stop-option="atr2" disabled>
 <span class="stop-option-label">2 × ATR</span>
+<span class="stop-option-values">
 <strong id="stop-option-price-atr2">—</strong>
-<small class="stop-option-loss" id="stop-option-loss-atr2">—</small></button>
+<small class="stop-option-loss" title="Percent below entry" id="stop-option-loss-atr2">—</small></span></button>
 <button class="stop-option" type="button" data-stop-option="atr3" disabled>
 <span class="stop-option-label">3 × ATR</span>
+<span class="stop-option-values">
 <strong id="stop-option-price-atr3">—</strong>
-<small class="stop-option-loss" id="stop-option-loss-atr3">—</small></button>
+<small class="stop-option-loss" title="Percent below entry" id="stop-option-loss-atr3">—</small></span></button>
 {configured_atr_option}
 </div>
 <div class="stop-loss-row"><div class="field">
 <label for="stop-loss">Stop-loss price · editable (₹)</label>
 <input id="stop-loss" name="stop_loss" type="number" min="0.01" step="any"
 inputmode="decimal" placeholder="Select a reference or enter a price" required>
-<small id="stop-loss-help">Enter a positive price below your entry price.</small>
+<small id="stop-loss-help">Below entry</small>
 </div><div class="stop-loss-help">
 <span id="market-average-source">Moving averages and ATR values load after selecting a stock.</span>
 </div></div>
@@ -4634,13 +4698,19 @@ inputmode="decimal" placeholder="Select a reference or enter a price" required>
 <div class="plan-metric"><span>Expected R:R</span>
 <strong id="metric-rr">—</strong></div>
 <div class="plan-metric"><span>Max account risk · 1%</span>
-<strong id="metric-max-risk">—</strong></div>
+<div class="metric-value-row"><strong id="metric-max-risk">—</strong>
+<small id="metric-max-risk-percent" title="Percent of account capital">—</small></div></div>
 <div class="plan-metric"><span>Actual risk per share</span>
-<strong id="metric-risk-per-share">—</strong><small id="metric-actual-risk-total">Total risk: —</small></div>
+<div class="metric-value-row">
+<strong id="metric-risk-per-share">—</strong>
+<small id="metric-risk-percent" title="Risk per share as a percent of entry">—</small></div>
+<small id="metric-actual-risk-total" title="Total risk as a percent of account capital">Total risk: —</small></div>
 <div class="plan-metric"><span>Expected profit</span>
-<strong id="metric-profit">—</strong></div>
+<div class="metric-value-row"><strong id="metric-profit">—</strong>
+<small id="metric-profit-percent" title="Expected profit as a percent of account capital">—</small></div></div>
 <div class="plan-metric"><span>Expected target price</span>
-<strong id="metric-target">—</strong><small id="metric-target-percent">—</small></div>
+<div class="metric-value-row"><strong id="metric-target">—</strong>
+<small id="metric-target-percent" title="Difference from live LTP">—</small></div></div>
 </div></section>
 <section class="calc-panel" aria-label="Position sizing">
 <h3 class="calc-heading">Position sizing</h3>
@@ -4648,8 +4718,8 @@ inputmode="decimal" placeholder="Select a reference or enter a price" required>
 <div class="plan-metric"><span>Position size</span>
 <strong id="metric-position-size">—</strong></div>
 <div class="plan-metric"><span>Total capital deployed</span>
-<strong id="metric-capital-deployed">—</strong>
-<small id="metric-capital-percent">—</small></div>
+<div class="metric-value-row"><strong id="metric-capital-deployed">—</strong>
+<small id="metric-capital-percent" title="Deployed capital as a percent of account capital">—</small></div></div>
 </div></section>
 <div class="form-actions"><button class="save-button" id="save-button" type="submit">
 Save setup</button><span class="form-status" id="form-status" aria-live="polite"></span></div>
@@ -4719,8 +4789,8 @@ function updateStopOptions() {{
     displayMetric(
       `stop-option-loss-${{key}}`,
       valid
-        ? `${{(((entryPrice - price) / entryPrice) * 100).toFixed(2)}}% below entry`
-        : hasEntry && hasPrice && price >= entryPrice ? "Not below entry" : "—"
+        ? `-${{(((entryPrice - price) / entryPrice) * 100).toFixed(2)}}%`
+        : hasEntry && hasPrice && price >= entryPrice ? "Above entry" : "—"
     );
     if (selectedStopOption === key && valid) selectedPrice = price;
   }}
@@ -4747,6 +4817,10 @@ function updateCalculations() {{
   const maxRisk = hasCapital ? capital * 0.01 : null;
   displayMetric("metric-max-risk", maxRisk === null ? "—" : formatRupees(maxRisk));
   displayMetric(
+    "metric-max-risk-percent",
+    maxRisk === null ? "—" : `${{((maxRisk / capital) * 100).toFixed(2)}}%`
+  );
+  displayMetric(
     "metric-rr",
     `${{planSettings.risk_reward_ratio.toLocaleString("en-IN", {{
       maximumFractionDigits: 2
@@ -4758,15 +4832,17 @@ function updateCalculations() {{
     for (const id of ["metric-risk-per-share", "metric-target", "metric-profit",
       "metric-position-size", "metric-capital-deployed"]) displayMetric(id, "—");
     displayMetric("metric-target-percent", "—");
+    displayMetric("metric-risk-percent", "—");
+    displayMetric("metric-profit-percent", "—");
     displayMetric("metric-actual-risk-total", "Total risk: —");
     displayMetric("metric-capital-percent", "—");
     if (hasMarketData && Number.isFinite(stopLoss) && stopLoss >= entryPrice) {{
       document.getElementById("stop-loss-help").textContent =
-        "Stop-loss price must be below entry price.";
+        "Must be below entry.";
       document.getElementById("stop-loss-help").classList.add("stop-loss-warning");
     }} else {{
       document.getElementById("stop-loss-help").textContent =
-        "Enter a positive price below your entry price.";
+        "Below entry";
       document.getElementById("stop-loss-help").classList.remove("stop-loss-warning");
     }}
     return;
@@ -4781,23 +4857,34 @@ function updateCalculations() {{
   const actualRisk = shares * riskPerShare;
   const expectedProfit = shares * rewardPerShare;
   const riskPercent = (riskPerShare / entryPrice) * 100;
+  const profitPercent = hasCapital ? (expectedProfit / capital) * 100 : null;
   displayMetric("metric-risk-per-share", formatRupees(riskPerShare));
-  displayMetric("metric-actual-risk-total", `Total risk: ${{formatRupees(actualRisk)}}`);
+  displayMetric("metric-risk-percent", `${{riskPercent.toFixed(2)}}% of entry`);
+  displayMetric(
+    "metric-actual-risk-total",
+    hasCapital
+      ? `Total ${{formatRupees(actualRisk)}} · ${{((actualRisk / capital) * 100).toFixed(2)}}% capital`
+      : "Total risk: —"
+  );
   displayMetric("metric-target", formatRupees(target));
   displayMetric(
     "metric-target-percent",
     Math.abs(targetPercentFromLtp) < 0.005
-      ? "At LTP"
-      : `${{Math.abs(targetPercentFromLtp).toFixed(2)}}% ${{targetPercentFromLtp > 0 ? "above" : "below"}} LTP`
+      ? "0.00% LTP"
+      : `${{targetPercentFromLtp > 0 ? "+" : "-"}}${{Math.abs(targetPercentFromLtp).toFixed(2)}}% LTP`
   );
   const stopLossHelp = document.getElementById("stop-loss-help");
-  stopLossHelp.textContent = `${{riskPercent.toFixed(2)}}% risk from entry`;
+  stopLossHelp.textContent = `-${{riskPercent.toFixed(2)}}%`;
   stopLossHelp.classList.add("stop-loss-warning");
   displayMetric("metric-position-size", hasCapital ? `${{shares.toLocaleString("en-IN")}} shares` : "—");
   displayMetric("metric-capital-deployed", hasCapital ? formatRupees(deployed) : "—");
   displayMetric("metric-capital-percent", hasCapital
-    ? `(${{((deployed / capital) * 100).toFixed(2)}}% of total capital)` : "—");
+    ? `${{((deployed / capital) * 100).toFixed(2)}}%` : "—");
   displayMetric("metric-profit", hasCapital ? formatRupees(expectedProfit) : "—");
+  displayMetric(
+    "metric-profit-percent",
+    profitPercent === null ? "—" : `${{profitPercent.toFixed(2)}}%`
+  );
 }}
 
 async function loadMarketData() {{
