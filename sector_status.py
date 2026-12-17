@@ -4396,7 +4396,7 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
 .hero-stat strong {{ display:block; color:var(--mint); font-size:28px; line-height:1.1; }}
 .hero-stat span {{ color:#c5ccdd; font-size:11px; }}
 .setup-card,.saved-card {{ padding:16px; border:1px solid var(--line);
-  border-radius:16px; background:white; box-shadow:0 6px 20px #25334b09; }}
+  border-radius:16px; background:white; box-shadow:0 6px 20px #25334b09; background:#d9e1f1;}}
 .section-heading {{ display:flex; justify-content:space-between; align-items:baseline;
   gap:12px; margin-bottom:15px; }}
 .section-heading h2 {{ margin:0; font-size:18px; }}
@@ -4486,7 +4486,13 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
 .stop-loss-row input:focus {{ border-color:#9289ed; box-shadow:0 0 0 3px #7569ed1c; }}
 .stop-loss-help {{ padding-bottom:10px; color:#8992a6; font-size:10px; }}
 .summary-grid {{ display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:9px; }}
-.position-grid {{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px; }}
+.position-grid {{ display:grid;
+  grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(100px,.65fr); gap:8px; }}
+.position-grid .plan-metric {{ padding:9px; }}
+.position-save-actions {{ display:flex; min-width:0; align-items:stretch;
+  justify-content:center; }}
+.position-save-actions .save-button {{ width:100%; }}
+.position-status {{ display:block; margin-top:4px; overflow-wrap:anywhere; }}
 .plan-metric {{ min-width:0; padding:12px; border:1px solid #e7ebf1;
   border-radius:9px; background:white; }}
 .plan-metric>span {{ display:block; min-height:28px; margin-bottom:6px;
@@ -4495,9 +4501,10 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
   font-size:15px; line-height:1.35; }}
 .plan-metric small {{ display:block; margin-top:4px; color:#8992a6; font-size:9px; }}
 .metric-value-row small {{ flex:none; margin:0; text-align:right; white-space:nowrap; }}
-#metric-max-risk-percent,#metric-risk-percent,#metric-actual-risk-total,
-#stop-loss-help {{ color:#b33d45; }}
-#metric-profit-percent,#metric-target-percent,#metric-capital-percent {{ color:#287545; }}
+.metric-value-row #metric-max-risk-percent,.metric-value-row #metric-profit-percent,
+.metric-value-row #metric-target-percent {{ font-size:12px; font-weight:850; }}
+#metric-max-risk-percent,#stop-loss-help {{ color:#b33d45; }}
+#metric-profit-percent,#metric-target-percent,#metric-capital-percent {{ color:#287545; font-size:10px; font-weight: 850;}}
 .stop-loss-warning {{ color:#b33d45 !important; font-weight:850; }}
 .saved-metric small.plan-change-negative {{ color:#b33d45; font-weight:800; }}
 .saved-metric small.plan-change-positive {{ color:#287545; font-weight:800; }}
@@ -4521,7 +4528,7 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
 @media(max-width:620px) {{
   .setup-shell {{ padding:8px 8px 16px; }}
   .setup-hero {{ display:none; }}
-  .setup-card {{ padding:9px; }}
+  .setup-card {{ padding:9px; background: #d9e1f1;}}
   .section-heading {{ margin-bottom:7px; }}
   .section-heading p {{ font-size:10px; }}
   .setup-card>.section-heading p {{ display:none; }}
@@ -4537,6 +4544,8 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
   .calc-heading {{ margin-bottom:6px; font-size:10px; }}
   .stop-selection-layout {{ grid-template-columns:minmax(0,1.35fr) minmax(112px,.9fr); gap:7px; }}
   .stop-options-grid,.summary-grid,.position-grid {{ grid-template-columns:repeat(2,minmax(0,1fr)); }}
+  .position-grid {{ grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(76px,.75fr); gap:4px; }}
+  .position-grid .plan-metric {{ padding:5px; }}
   .stop-options-grid {{ gap:5px; }}
   .stop-option {{ min-height:52px; gap:2px; padding:5px; }}
   .stop-option-label,.stop-option-loss {{ font-size:8px; }}
@@ -4550,6 +4559,8 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
   .plan-metric>span {{ min-height:18px; margin-bottom:3px; font-size:8px; line-height:1.2; }}
   .plan-metric strong {{ font-size:11px; }}
   .plan-metric small {{ margin-top:2px; font-size:8px; }}
+  .metric-value-row #metric-max-risk-percent,.metric-value-row #metric-profit-percent,
+  .metric-value-row #metric-target-percent {{ font-size:10px; }}
   .save-button {{ min-height:34px; }}
   .saved-setups-grid {{ grid-template-columns:1fr; }}
   .saved-metrics-grid {{ grid-template-columns:repeat(2,minmax(0,1fr)); }}
@@ -4562,7 +4573,7 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
   .setup-hero p {{ font-size:11px; }}
   .hero-stat {{ min-width:100px; padding:8px 12px; }}
   .hero-stat strong {{ font-size:20px; }}
-  .setup-card {{ padding:11px; }}
+  .setup-card {{ padding:11px; background: #d9e1f1;}}
   .section-heading {{ margin-bottom:8px; }}
   .setup-form {{ gap:6px; }}
   .setup-entry-grid {{ padding:7px; }}
@@ -4621,9 +4632,13 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
   .summary-grid {{ grid-template-columns:repeat(4,minmax(0,1fr)); gap:3px; }}
   .position-grid {{ gap:4px; }}
   .plan-metric {{ padding:4px; }}
+  .position-grid .plan-metric {{ padding:4px; }}
   .plan-metric>span {{ min-height:17px; margin-bottom:2px; font-size:7px; line-height:1.1; }}
   .plan-metric strong {{ font-size:8px; }}
   .plan-metric small {{ margin-top:1px; font-size:6px; }}
+  .metric-value-row #metric-max-risk-percent,.metric-value-row #metric-profit-percent
+    {{ font-size:8px; }}
+  .metric-value-row #metric-target-percent {{ font-size:7.5px; }}
   .metric-value-row {{ gap:1px; }}
   .save-button {{ min-height:28px; padding:0 12px; font-size:10px; }}
   .form-status {{ font-size:9px; }}
@@ -4703,8 +4718,8 @@ inputmode="decimal" placeholder="Select a reference or enter a price" required>
 <div class="plan-metric"><span>Actual risk per share</span>
 <div class="metric-value-row">
 <strong id="metric-risk-per-share">—</strong>
-<small id="metric-risk-percent" title="Risk per share as a percent of entry">—</small></div>
-<small id="metric-actual-risk-total" title="Total risk as a percent of account capital">Total risk: —</small></div>
+</div>
+<small id="metric-actual-risk-total" title="Total position risk">Total risk: —</small></div>
 <div class="plan-metric"><span>Expected profit</span>
 <div class="metric-value-row"><strong id="metric-profit">—</strong>
 <small id="metric-profit-percent" title="Expected profit as a percent of account capital">—</small></div></div>
@@ -4720,9 +4735,10 @@ inputmode="decimal" placeholder="Select a reference or enter a price" required>
 <div class="plan-metric"><span>Total capital deployed</span>
 <div class="metric-value-row"><strong id="metric-capital-deployed">—</strong>
 <small id="metric-capital-percent" title="Deployed capital as a percent of account capital">—</small></div></div>
+<div class="position-save-actions"><button class="save-button" id="save-button" type="submit">
+Save setup</button></div>
 </div></section>
-<div class="form-actions"><button class="save-button" id="save-button" type="submit">
-Save setup</button><span class="form-status" id="form-status" aria-live="polite"></span></div>
+<span class="form-status position-status" id="form-status" aria-live="polite"></span>
 </form></section>
 <section class="saved-card" aria-labelledby="saved-setups-heading">
 <div class="section-heading"><div><h2 id="saved-setups-heading">Saved setups</h2>
@@ -4832,7 +4848,6 @@ function updateCalculations() {{
     for (const id of ["metric-risk-per-share", "metric-target", "metric-profit",
       "metric-position-size", "metric-capital-deployed"]) displayMetric(id, "—");
     displayMetric("metric-target-percent", "—");
-    displayMetric("metric-risk-percent", "—");
     displayMetric("metric-profit-percent", "—");
     displayMetric("metric-actual-risk-total", "Total risk: —");
     displayMetric("metric-capital-percent", "—");
@@ -4856,26 +4871,24 @@ function updateCalculations() {{
   const deployed = shares * entryPrice;
   const actualRisk = shares * riskPerShare;
   const expectedProfit = shares * rewardPerShare;
-  const riskPercent = (riskPerShare / entryPrice) * 100;
   const profitPercent = hasCapital ? (expectedProfit / capital) * 100 : null;
   displayMetric("metric-risk-per-share", formatRupees(riskPerShare));
-  displayMetric("metric-risk-percent", `${{riskPercent.toFixed(2)}}% of entry`);
   displayMetric(
     "metric-actual-risk-total",
     hasCapital
-      ? `Total ${{formatRupees(actualRisk)}} · ${{((actualRisk / capital) * 100).toFixed(2)}}% capital`
+      ? `Total risk: ${{formatRupees(actualRisk)}}`
       : "Total risk: —"
   );
   displayMetric("metric-target", formatRupees(target));
   displayMetric(
     "metric-target-percent",
     Math.abs(targetPercentFromLtp) < 0.005
-      ? "0.00% LTP"
-      : `${{targetPercentFromLtp > 0 ? "+" : "-"}}${{Math.abs(targetPercentFromLtp).toFixed(2)}}% LTP`
+      ? "0.00%"
+      : `${{targetPercentFromLtp > 0 ? "+" : "-"}}${{Math.abs(targetPercentFromLtp).toFixed(2)}}%`
   );
   const stopLossHelp = document.getElementById("stop-loss-help");
-  stopLossHelp.textContent = `-${{riskPercent.toFixed(2)}}%`;
-  stopLossHelp.classList.add("stop-loss-warning");
+  stopLossHelp.textContent = "";
+  stopLossHelp.classList.remove("stop-loss-warning");
   displayMetric("metric-position-size", hasCapital ? `${{shares.toLocaleString("en-IN")}} shares` : "—");
   displayMetric("metric-capital-deployed", hasCapital ? formatRupees(deployed) : "—");
   displayMetric("metric-capital-percent", hasCapital

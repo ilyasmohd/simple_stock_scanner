@@ -80,9 +80,10 @@ price, configurable Wilder ATR, and 10- and 20-day EMAs using daily Yahoo
 Finance data. Select the 10EMA, 20EMA, 2×ATR, or 3×ATR
 level as the stop, or enter a custom stop price. The percentage risk from entry,
 target, and position sizing recalculate as the entry, stop, or account capital
-changes. The planner also shows risk per share as a percentage of entry, total
-risk and expected profit as percentages of account capital, and the target's
-percentage above or below LTP. Its compact layout adapts to short screens. ATR
+changes. The planner shows the maximum account-risk and expected-profit
+percentages beside their amounts, the target's percentage above or below LTP,
+and deployed capital as a percentage of account capital. Its compact layout
+adapts to short screens. ATR
 period, default ATR multiple, and risk/reward ratio are managed
 from the **Settings** page and stored in `application_settings.json`. Yahoo
 Finance prices may be delayed, and these values are planning aids, not
