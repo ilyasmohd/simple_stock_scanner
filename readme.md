@@ -76,12 +76,14 @@ suggestions, and any symbol can be entered manually. Setups are saved in the
 `Stock Setups` worksheet of `masterdata_excels/ticker-master-data.xlsx`, one
 row per symbol; saving an existing symbol updates its values and timestamp.
 When a symbol is entered or selected, the page fetches its latest available
-price and calculates the 14-day Wilder ATR using daily Yahoo Finance data. The
-entry price defaults to the latest available price, and the suggested stop is
-two ATRs below the entry price. The stop's percentage distance below (or above)
-the latest available price updates as you edit it. Entry, ATR, and stop values
-remain editable. Yahoo Finance prices may be delayed; the 2-ATR stop is a
-planning default, not a universal trading rule.
+price, configurable Wilder ATR, and 10- and 20-day EMAs using daily Yahoo
+Finance data. Select the 10EMA, 20EMA, 2×ATR, or 3×ATR
+level as the stop, or enter a custom stop price. The percentage risk from entry,
+target, and position sizing recalculate as the entry, stop, or account capital
+changes. ATR period, default ATR multiple, and risk/reward ratio are managed
+from the **Settings** page and stored in `application_settings.json`. Yahoo
+Finance prices may be delayed, and these values are planning aids, not
+universal trading rules. Previously saved setup rows retain their saved values.
 
 ## Tradebook
 
