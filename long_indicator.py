@@ -35,6 +35,8 @@ Every Pine output is reproduced bar by bar:
 
 Everything (RS, RSI, EMA distances, Supertrend, stock_status) is computed on the
 bars of the selected --timeframe (default 1d; 4h, 1wk, ... all supported).
+The printed `date` column is YYYY-MM-DD for 1d/1wk/1mo and YYYY-MM-DD HH:MM (IST bar
+start) for intraday timeframes such as 1h and 4h.
 
 stock_status  (layers; each layer is only looked at once the one before it passed)
     Layer 1  trend    super_trend == UP  AND  close > 20 EMA   (= not in a downtrend)
@@ -569,6 +571,9 @@ NATIVE_TIMEFRAMES: Dict[str, Tuple[str, str]] = {
 # timeframe -> minutes, built from 1h bars anchored at the NSE open (as TradingView does)
 RESAMPLED_TIMEFRAMES: Dict[str, int] = {"2h": 120, "3h": 180, "4h": 240}
 
+# timeframes whose output date column carries no time of day
+DATE_ONLY_TIMEFRAMES = ("1d", "1wk", "1mo")
+
 TIMEFRAME_ALIASES = {
     "1": "1m", "5": "5m", "15": "15m", "30": "30m",
     "60": "1h", "60m": "1h", "1hr": "1h",
@@ -760,7 +765,9 @@ def main(argv: Optional[list] = None) -> int:
          "super_trend", "stock_status"]
     ].tail(args.history).copy()
     table = table.rename(columns={"rs_position": "short_rs_position"})
-    table.insert(0, "date", table.index.strftime("%Y-%m-%d"))
+    # daily / weekly / monthly bars -> date only; any intraday timeframe (1h, 4h, ...) -> date + time
+    date_fmt = "%Y-%m-%d" if normalize_timeframe(args.timeframe) in DATE_ONLY_TIMEFRAMES else "%Y-%m-%d %H:%M"
+    table.insert(0, "date", table.index.strftime(date_fmt))
     table[rsi_col] = table[rsi_col].round(2)
     table["close"] = table["close"].round(2)
     table["9ema_dist"] = table["9ema_dist"].round(2)
