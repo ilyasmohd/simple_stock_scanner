@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-rsi_smoothing.py
+short_indicator.py
 ================
 Python 3 port of the TradingView Pine v6 "Relative Strength Index" indicator
 with these settings:
@@ -22,10 +22,10 @@ Output columns (printed to the console)
 
 Usage
 -----
-    python rsi_smoothing.py KOPRAN                 # 1d timeframe (default), last 10 bars
-    python rsi_smoothing.py KOPRAN -t 4h           # 4-hour
-    python rsi_smoothing.py KOPRAN.NS -n 30        # daily, last 30 bars
-    python rsi_smoothing.py KOPRAN -t 1h --all     # whole history
+    python short_indicator.py KOPRAN                 # 1d timeframe (default), last 10 bars
+    python short_indicator.py KOPRAN -t 4h           # 4-hour
+    python short_indicator.py KOPRAN.NS -n 30        # daily, last 30 bars
+    python short_indicator.py KOPRAN -t 1h --all     # whole history
 
 Supported timeframes: 1h, 4h, 1d, 1wk
 Data source: yfinance (NSE symbols, ".NS" suffix added automatically).

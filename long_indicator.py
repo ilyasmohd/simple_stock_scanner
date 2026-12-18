@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-relative_strength.py
+long_indicator.py
 ====================
 
 Python 3 port of the TradingView Pine Script v6 indicator
@@ -29,15 +29,34 @@ Every Pine output is reproduced bar by bar:
     (added) RS line vs zero                ->  rs_position ('ABOVE_0'/'BELOW_0'/'AT_0')
     (added) ta.rsi(close, 14)              ->  rsi_14
     (added) long RS (period 52) vs zero    ->  rs_long, long_rs_position
-    (added) RSI >= 60 -> BUY, else SELL    ->  rsi_signal
+    (added) Supertrend (ATR 10, factor 3)  ->  super_trend ('UP'/'DOWN'), supertrend, st_direction
+    (added) layered trend / RS / RSI verdict ->  stock_status
     refDateLabel (last bar only)           ->  reference_label() helper
+
+Everything (RS, RSI, EMA distances, Supertrend, stock_status) is computed on the
+bars of the selected --timeframe (default 1d; 4h, 1wk, ... all supported).
+
+stock_status  (layers; each layer is only looked at once the one before it passed)
+    Layer 1  trend    super_trend == UP  AND  close > 20 EMA   (= not in a downtrend)
+    Layer 2  strength short RS above 0                          (stock really outperforms)
+    Layer 3  momentum RSI >= rsi_buy_level (60)                 (stock is gaining speed)
+    The order in which RS and RSI turn positive does not matter; both are needed for BUY.
+
+    DOWNTREND        Supertrend DOWN and close <= 20 EMA
+    MIXED            only one of the two trend conditions holds (trend not confirmed)
+    UP_OR_SIDEWAYS   trend layer passed, but neither RS nor RSI confirms yet
+    RS_OK_WAIT_RSI   trend + short RS above 0, RSI still below 60
+    RSI_OK_WAIT_RS   trend + RSI >= 60, short RS not above 0 yet
+    BUY              trend + short RS above 0 + RSI >= 60
+    STRONG_BUY       BUY and the long RS (52) is above 0 as well
+    (blank)          not enough bars yet for Supertrend / short RS / RSI
 
 Usage (CLI, data from Yahoo Finance via yfinance):
 
-    python relative_strength.py NSE:RELIANCE
-    python relative_strength.py TATAMOTORS --timeframe 1d --history 30
-    python relative_strength.py TATAMOTORS --timeframe 1w --history 30 --copy
-    python relative_strength.py NSE:SSWL --timeframe 4h --show-ma --rs-trend --csv sswl_rs.csv
+    python long_indicator.py NSE:RELIANCE
+    python long_indicator.py TATAMOTORS --timeframe 1d --history 30
+    python long_indicator.py TATAMOTORS --timeframe 1w --history 30 --copy
+    python long_indicator.py NSE:SSWL --timeframe 4h --show-ma --rs-trend --csv sswl_rs.csv
 
 Usage (library, with your own OHLC data, e.g. from a database):
 
@@ -106,19 +125,24 @@ class RSSettings:
     length_price_sma: int = 50              # Price Confirmation period
     rsi_length: int = 14                    # (added) RSI length, on base close
     long_length: int = 52                   # (added) Long RS period (same formula as `length`)
-    rsi_buy_level: float = 60.0             # (added) RSI >= this -> BUY, otherwise SELL
+    rsi_buy_level: float = 60.0             # (added) RSI >= this confirms momentum in stock_status
+    st_atr_period: int = 10                 # (added) Supertrend ATR length
+    st_factor: float = 3.0                  # (added) Supertrend factor
 
     def validate(self) -> None:
         if self.source not in SOURCE_FUNCS:
             raise ValueError(
                 f"source must be one of {sorted(SOURCE_FUNCS)}, got {self.source!r}"
             )
-        for name in ("length", "trend_range", "length_rs_ma", "length_price_sma", "rsi_length", "long_length"):
+        for name in ("length", "trend_range", "length_rs_ma", "length_price_sma", "rsi_length", "long_length", "st_atr_period"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"{name} must be an integer >= 1, got {value!r}")
         if isinstance(self.rsi_buy_level, bool) or not isinstance(self.rsi_buy_level, (int, float)):
             raise ValueError(f"rsi_buy_level must be a number, got {self.rsi_buy_level!r}")
+        if (isinstance(self.st_factor, bool) or not isinstance(self.st_factor, (int, float))
+                or not self.st_factor >= 0.01):
+            raise ValueError(f"st_factor must be a number >= 0.01, got {self.st_factor!r}")
 
 
 # --------------------------------------------------------------------------- #
@@ -169,6 +193,76 @@ def ta_rsi(series: pd.Series, length: int) -> pd.Series:
     rsi = rsi.where(up != 0.0, 0.0)
     rsi = rsi.where(down != 0.0, 100.0)
     return rsi.where(up.notna() & down.notna())
+
+
+def ta_atr(high: pd.Series, low: pd.Series, close: pd.Series, length: int) -> pd.Series:
+    """ta.atr = ta.rma(ta.tr(true), length). True range of the first bar is high - low."""
+    h = high.to_numpy(dtype=float)
+    l = low.to_numpy(dtype=float)
+    c = close.to_numpy(dtype=float)
+    tr = np.empty(len(c), dtype=float)
+    tr[0] = h[0] - l[0]
+    if len(c) > 1:
+        tr[1:] = np.maximum(
+            h[1:] - l[1:],
+            np.maximum(np.abs(h[1:] - c[:-1]), np.abs(l[1:] - c[:-1])),
+        )
+    return ta_rma(pd.Series(tr, index=close.index), length)
+
+
+def ta_supertrend(
+    high: pd.Series, low: pd.Series, close: pd.Series, factor: float, atr_length: int
+) -> Tuple[pd.Series, pd.Series]:
+    """
+    ta.supertrend(factor, atrPeriod) -> (supertrend, direction); bar-by-bar transcription
+    of Pine's reference implementation (src = hl2). direction: -1 = uptrend, 1 = downtrend.
+
+    Both outputs are NaN on the first bar (Pine: barstate.isfirst ? na) and while the ATR is
+    still warming up (the first atr_length - 1 bars), so no trend is reported there.
+    """
+    n = len(close)
+    atr = ta_atr(high, low, close, atr_length)
+    hl2 = ((high.to_numpy(dtype=float) + low.to_numpy(dtype=float)) / 2.0).tolist()
+    close_l = close.to_numpy(dtype=float).tolist()
+    atr_l = atr.to_numpy(dtype=float).tolist()
+
+    st_out = [float("nan")] * n
+    dir_out = [1] * n
+    prev_lower = 0.0                 # nz(lowerBand[1])
+    prev_upper = 0.0                 # nz(upperBand[1])
+    prev_st = float("nan")           # superTrend[1]
+
+    for i in range(n):
+        upper = hl2[i] + factor * atr_l[i]       # NaN while the ATR is NaN (as in Pine)
+        lower = hl2[i] - factor * atr_l[i]
+        prev_close = close_l[i - 1] if i > 0 else float("nan")
+
+        # NaN comparisons are False in Python, matching Pine's na semantics.
+        if not (lower > prev_lower or prev_close < prev_lower):
+            lower = prev_lower
+        if not (upper < prev_upper or prev_close > prev_upper):
+            upper = prev_upper
+
+        if i == 0 or atr_l[i - 1] != atr_l[i - 1]:      # na(atr[1])
+            direction = 1
+        elif prev_st == prev_upper:
+            direction = -1 if close_l[i] > upper else 1
+        else:
+            direction = 1 if close_l[i] < lower else -1
+
+        st = lower if direction == -1 else upper
+        st_out[i] = st
+        dir_out[i] = direction
+        prev_lower = 0.0 if lower != lower else lower
+        prev_upper = 0.0 if upper != upper else upper
+        prev_st = st
+
+    warmup = np.array(atr.isna().to_numpy(), dtype=bool, copy=True)
+    if n:
+        warmup[0] = True
+    st_arr = np.where(warmup, np.nan, np.asarray(st_out, dtype=float))
+    dir_arr = np.where(warmup, np.nan, np.asarray(dir_out, dtype=float))
+    return pd.Series(st_arr, index=close.index), pd.Series(dir_arr, index=close.index)
 
 
 # --------------------------------------------------------------------------- #
@@ -290,13 +384,6 @@ def compute_relative_strength(
     res_long = (base_symbol / base_symbol.shift(LL)) / (comp_symbol / comp_symbol.shift(LL)) - 1.0
     res_long = res_long.replace([np.inf, -np.inf], np.nan)
 
-    # (added) RSI signal: BUY when RSI >= rsi_buy_level, SELL when below, None while RSI is na
-    rsi_series = ta_rsi(base["close"].astype(float), s.rsi_length)
-    rsi_signal = np.where(
-        rsi_series.isna(), None,
-        np.where(rsi_series >= s.rsi_buy_level, "BUY", "SELL"),
-    )
-
     nan_series = pd.Series(np.nan, index=res.index)
     result = pd.DataFrame(
         {
@@ -327,7 +414,6 @@ def compute_relative_strength(
             "long_rs_position": np.where(res_long > 0, "ABOVE_0",
                                          np.where(res_long < 0, "BELOW_0",
                                                   np.where(res_long == 0, "AT_0", None))),
-            "rsi_signal": rsi_signal,
         },
         index=base_symbol.index,
     )
@@ -353,6 +439,117 @@ def reference_label(result: pd.DataFrame, settings: Optional[RSSettings] = None)
         "text": f"RS-{L} reference, {ref_time.day}-{ref_time.month}-{ref_time.year}",
         "style": "label_up" if rs_at_ref > 0 else "label_down",
     }
+
+
+STATUS_DOWNTREND = "DOWNTREND"
+STATUS_MIXED = "MIXED"
+STATUS_UP_OR_SIDEWAYS = "UP_OR_SIDEWAYS"
+STATUS_RS_OK_WAIT_RSI = "RS_OK_WAIT_RSI"
+STATUS_RSI_OK_WAIT_RS = "RSI_OK_WAIT_RS"
+STATUS_BUY = "BUY"
+STATUS_STRONG_BUY = "STRONG_BUY"
+
+
+def classify_stock_status(
+    super_trend: pd.Series,
+    ema20_dist: pd.Series,
+    rsi: pd.Series,
+    short_rs_position: pd.Series,
+    long_rs_position: pd.Series,
+    rsi_level: float = 60.0,
+) -> pd.Series:
+    """
+    Layered verdict per bar (see the module docstring). Returns None for bars where
+    Supertrend, the 20 EMA distance, RSI or the short RS are not available yet.
+    A missing long RS only means STRONG_BUY cannot be reached (the bar stays BUY).
+    """
+    st_up = (super_trend == "UP").to_numpy(dtype=bool)
+    st_down = (super_trend == "DOWN").to_numpy(dtype=bool)
+    above_ema = (ema20_dist > 0).to_numpy(dtype=bool)
+    rs_ok = (short_rs_position == "ABOVE_0").to_numpy(dtype=bool)
+    long_ok = (long_rs_position == "ABOVE_0").to_numpy(dtype=bool)
+    rsi_ok = (rsi >= rsi_level).to_numpy(dtype=bool)
+
+    valid = (
+        (st_up | st_down)
+        & ema20_dist.notna().to_numpy(dtype=bool)
+        & rsi.notna().to_numpy(dtype=bool)
+        & short_rs_position.notna().to_numpy(dtype=bool)
+    )
+
+    trend_ok = st_up & above_ema                 # Layer 1: not in a downtrend
+    downtrend = ~st_up & ~above_ema              # both trend conditions fail
+    status = np.select(
+        [
+            ~valid,
+            downtrend,
+            ~trend_ok,                           # exactly one trend condition holds
+            rs_ok & rsi_ok & long_ok,
+            rs_ok & rsi_ok,
+            rs_ok,
+            rsi_ok,
+        ],
+        [
+            None,
+            STATUS_DOWNTREND,
+            STATUS_MIXED,
+            STATUS_STRONG_BUY,
+            STATUS_BUY,
+            STATUS_RS_OK_WAIT_RSI,
+            STATUS_RSI_OK_WAIT_RS,
+        ],
+        default=STATUS_UP_OR_SIDEWAYS,
+    )
+    return pd.Series(status, index=super_trend.index, dtype=object)
+
+
+def add_supertrend_and_status(
+    result: pd.DataFrame,
+    base_df: pd.DataFrame,
+    settings: Optional[RSSettings] = None,
+) -> pd.DataFrame:
+    """
+    Add supertrend, st_direction, super_trend ('UP'/'DOWN') and stock_status to `result`.
+    `base_df` must be the same bars (same timeframe) that `result` was computed from, so the
+    whole table always refers to one timeframe. Needs 9ema_dist/20ema_dist/rsi columns in
+    `result` (run_for_symbol adds them).
+    """
+    s = settings or RSSettings()
+    s.validate()
+
+    ohlc = _prepare_ohlc(base_df, "base", ("high", "low", "close"))[["high", "low", "close"]]
+    ohlc = ohlc.dropna()
+    if ohlc.empty:
+        raise ValueError("base data has no valid high/low/close bars for Supertrend")
+    if result.index.tz is not None and ohlc.index.tz is None:
+        ohlc = ohlc.copy()
+        ohlc.index = ohlc.index.tz_localize(IST)
+    elif result.index.tz is None and ohlc.index.tz is not None:
+        ohlc = ohlc.copy()
+        ohlc.index = ohlc.index.tz_localize(None)
+
+    st_line, st_dir = ta_supertrend(
+        ohlc["high"], ohlc["low"], ohlc["close"], float(s.st_factor), s.st_atr_period
+    )
+    st_line = st_line.reindex(result.index)
+    st_dir = st_dir.reindex(result.index)
+
+    result = result.copy()
+    result["supertrend"] = st_line
+    result["st_direction"] = st_dir
+    result["super_trend"] = pd.Series(
+        np.where(st_dir < 0, "UP", np.where(st_dir > 0, "DOWN", None)),
+        index=result.index, dtype=object,
+    )
+    result["stock_status"] = classify_stock_status(
+        result["super_trend"],
+        result["20ema_dist"],
+        result[f"rsi_{s.rsi_length}"],
+        result["rs_position"],
+        result["long_rs_position"],
+        s.rsi_buy_level,
+    )
+    return result
 
 
 # --------------------------------------------------------------------------- #
@@ -440,7 +637,7 @@ def resample_intraday(df: pd.DataFrame, minutes: int, session_start: str = NSE_S
     return out.dropna(subset=["close"])
 
 
-def fetch_ohlcv(symbol: str, timeframe: str = "4h", period: Optional[str] = None) -> pd.DataFrame:
+def fetch_ohlcv(symbol: str, timeframe: str = "1d", period: Optional[str] = None) -> pd.DataFrame:
     try:
         import yfinance as yf
     except ImportError as exc:  # pragma: no cover
@@ -488,6 +685,9 @@ def run_for_symbol(
     result["9ema_dist"] = (close / ema_9 - 1.0) * 100.0
     result["20ema_dist"] = (close / ema_20 - 1.0) * 100.0
 
+    # Supertrend + layered stock_status, on the very same bars / timeframe as everything above
+    result = add_supertrend_and_status(result, base_df, s)
+
     return result
 
 
@@ -497,7 +697,7 @@ def run_for_symbol(
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Relative Strength (bharatTrader) - Python port")
     p.add_argument("symbol", help="Stock, e.g. NSE:RELIANCE or RELIANCE")
-    p.add_argument("--timeframe", "-t", default="4h", help="1m 5m 15m 30m 1h 2h 3h 4h 1d 1wk 1mo (default 4h)")
+    p.add_argument("--timeframe", "-t", default="1d", help="1m 5m 15m 30m 1h 2h 3h 4h 1d 1wk 1mo (default 1d)")
     p.add_argument("--period", default=None, help="yfinance history period override, e.g. 2y, 720d")
     p.add_argument("--comparative", default="NSE:NIFTY", help="Comparative symbol (default NSE:NIFTY)")
     p.add_argument("--source", default="close", choices=sorted(SOURCE_FUNCS))
@@ -514,7 +714,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--price-sma-length", type=int, default=50)
     p.add_argument("--rsi-length", type=int, default=14, help="RSI length (default 14)")
     p.add_argument("--long-length", type=int, default=52, help="Long RS period (default 52)")
-    p.add_argument("--rsi-buy-level", type=float, default=60.0, help="RSI >= this -> BUY, else SELL (default 60)")
+    p.add_argument("--rsi-buy-level", type=float, default=60.0, help="RSI >= this confirms momentum in stock_status (default 60)")
+    p.add_argument("--st-atr-period", type=int, default=10, help="Supertrend ATR length (default 10)")
+    p.add_argument("--st-factor", type=float, default=3.0, help="Supertrend factor (default 3.0)")
     p.add_argument("--history", type=int, default=20, help="Number of most recent bars to print")
     p.add_argument("--csv", default=None, help="Save the full result to this CSV path")
     p.add_argument("--copy", action="store_true", help="Copy the output table to the Windows clipboard")
@@ -540,6 +742,8 @@ def main(argv: Optional[list] = None) -> int:
         rsi_length=args.rsi_length,
         long_length=args.long_length,
         rsi_buy_level=args.rsi_buy_level,
+        st_atr_period=args.st_atr_period,
+        st_factor=args.st_factor,
     )
     try:
         settings.validate()
@@ -552,7 +756,8 @@ def main(argv: Optional[list] = None) -> int:
 
     rsi_col = f"rsi_{settings.rsi_length}"
     table = result[
-        ["close", "9ema_dist", "20ema_dist", rsi_col, "rs_position", "long_rs_position", "rsi_signal"]
+        ["close", "9ema_dist", "20ema_dist", rsi_col, "rs_position", "long_rs_position",
+         "super_trend", "stock_status"]
     ].tail(args.history).copy()
     table = table.rename(columns={"rs_position": "short_rs_position"})
     table.insert(0, "date", table.index.strftime("%Y-%m-%d"))
