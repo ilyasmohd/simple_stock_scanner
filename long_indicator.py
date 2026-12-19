@@ -642,7 +642,12 @@ def resample_intraday(df: pd.DataFrame, minutes: int, session_start: str = NSE_S
     return out.dropna(subset=["close"])
 
 
-def fetch_ohlcv(symbol: str, timeframe: str = "1d", period: Optional[str] = None) -> pd.DataFrame:
+def fetch_ohlcv(
+    symbol: str,
+    timeframe: str = "1d",
+    period: Optional[str] = None,
+    completed_4h_start: Optional[pd.Timestamp] = None,
+) -> pd.DataFrame:
     try:
         import yfinance as yf
     except ImportError as exc:  # pragma: no cover
@@ -655,9 +660,20 @@ def fetch_ohlcv(symbol: str, timeframe: str = "1d", period: Optional[str] = None
         interval, default_period = NATIVE_TIMEFRAMES[tf]
 
     yahoo = tv_to_yahoo(symbol)
-    raw = yf.Ticker(yahoo).history(
-        period=period or default_period, interval=interval, auto_adjust=False, actions=False
-    )
+    ticker = yf.Ticker(yahoo)
+    if interval == "1h" and not period:
+        end = pd.Timestamp.now(tz=IST)
+        raw = ticker.history(
+            start=end - pd.Timedelta(default_period.upper()),
+            end=end,
+            interval=interval,
+            auto_adjust=False,
+            actions=False,
+        )
+    else:
+        raw = ticker.history(
+            period=period or default_period, interval=interval, auto_adjust=False, actions=False
+        )
     if raw is None or raw.empty:
         raise ValueError(f"No data returned for {symbol} ({yahoo}) on {tf}")
 
@@ -669,6 +685,24 @@ def fetch_ohlcv(symbol: str, timeframe: str = "1d", period: Optional[str] = None
     df = df.sort_index(kind="mergesort")
     df = df[~df.index.duplicated(keep="last")]
 
+    if completed_4h_start is not None:
+        if tf != "4h" or completed_4h_start.tz is None or df.index.tz is None:
+            raise ValueError("Completed 4h validation requires timezone-aware 4h data")
+        start = completed_4h_start.tz_convert(IST)
+        if start.time() == pd.Timestamp("09:15").time():
+            hours = 4
+        elif start.time() == pd.Timestamp("13:15").time():
+            hours = 3
+        else:
+            raise ValueError(f"Invalid NSE 4h candle start: {start}")
+        expected = pd.date_range(start, periods=hours, freq="h")
+        required = ("open", "high", "low", "close")
+        if not set(required).issubset(df.columns) or not expected.isin(df.index).all():
+            raise ValueError(f"Incomplete hourly data for {symbol}, candle starting {start}")
+        if df.loc[expected, list(required)].isna().any().any():
+            raise ValueError(f"Invalid hourly data for {symbol}, candle starting {start}")
+        df = df.loc[:expected[-1]]
+
     if tf in RESAMPLED_TIMEFRAMES:
         df = resample_intraday(df, RESAMPLED_TIMEFRAMES[tf])
     return df
@@ -679,10 +713,15 @@ def run_for_symbol(
     timeframe: str = "1d",
     settings: Optional[RSSettings] = None,
     period: Optional[str] = None,
+    completed_4h_start: Optional[pd.Timestamp] = None,
 ) -> pd.DataFrame:
     s = settings or RSSettings()
-    base_df = fetch_ohlcv(symbol, timeframe, period)
-    comp_df = fetch_ohlcv(s.comparative_symbol, timeframe, period)
+    if completed_4h_start is None:
+        base_df = fetch_ohlcv(symbol, timeframe, period)
+        comp_df = fetch_ohlcv(s.comparative_symbol, timeframe, period)
+    else:
+        base_df = fetch_ohlcv(symbol, timeframe, period, completed_4h_start)
+        comp_df = fetch_ohlcv(s.comparative_symbol, timeframe, period, completed_4h_start)
     result = compute_relative_strength(base_df, comp_df, s)
     close = base_df["close"].astype(float)
     ema_9 = close.ewm(span=9, adjust=False).mean()
