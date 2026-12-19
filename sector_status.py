@@ -6,12 +6,16 @@ import base64
 import binascii
 import html
 import json
+import logging
 import math
 import os
+import re
 import tempfile
 import threading
 import uuid
 import webbrowser
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -20,7 +24,7 @@ from urllib.parse import quote, urlencode
 import pandas as pd
 import uvicorn
 import yfinance as yf
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
@@ -32,6 +36,7 @@ from kiteconnect.exceptions import KiteException, TokenException
 from openpyxl import load_workbook
 from openpyxl.styles import Font, PatternFill
 from pydantic import BaseModel, Field
+from requests.exceptions import RequestException
 from yfinance.exceptions import YFException
 from symbol_copy import SYMBOL_COPY_CSS, SYMBOL_COPY_SCRIPT, render_copy_button
 from settings_store import (
@@ -174,8 +179,6 @@ MARKET_CAP_LABELS = {
     "midcap": "Mid Cap",
     "smallcap": "Small Cap",
 }
-MARKET_CAP_SORT_ORDER = {"large cap": 0, "mid cap": 1, "small cap": 2}
-
 SITE_NAV_CSS = """
 .site-header {
   position:sticky; top:8px; z-index:30; display:flex; align-items:center;
@@ -283,7 +286,16 @@ def _render_primary_navigation(
         f"{link_html}{refresh_link}</nav></header>"
     )
 
-app = FastAPI(title="Sector Status Dashboard")
+@asynccontextmanager
+async def dashboard_lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    start_investment_monitor()
+    try:
+        yield
+    finally:
+        stop_investment_monitor()
+
+
+app = FastAPI(title="Sector Status Dashboard", lifespan=dashboard_lifespan)
 app.include_router(zerodha_session_router)
 MASTERDATA_WRITE_LOCK = threading.Lock()
 
@@ -324,6 +336,10 @@ class TradeRecordAlreadyClosedError(ValueError):
     """Raised when attempting to close an already closed trade."""
 
 
+class TradeScreenshotExistsError(ValueError):
+    """Raised when a trade already has a screenshot."""
+
+
 class TradeRecordCreate(BaseModel):
     symbol: str = Field(max_length=40)
     buy_price: float
@@ -334,6 +350,13 @@ class TradeRecordCreate(BaseModel):
     investment_amount: float
     buy_date: date
     notes: str = Field(default="", max_length=4000)
+    screenshot_base64: str = Field(
+        default="",
+        max_length=(MAX_TRADEBOOK_IMAGE_BYTES * 4 // 3) + 4
+    )
+
+
+class TradeScreenshotCreate(BaseModel):
     screenshot_base64: str = Field(
         max_length=(MAX_TRADEBOOK_IMAGE_BYTES * 4 // 3) + 4
     )
@@ -985,6 +1008,8 @@ def fetch_stock_setup_market_data(
     ema_20 = float(close_series.ewm(span=20, adjust=False).mean().iloc[-1])
     if not all(math.isfinite(value) and value > 0 for value in (ema_10, ema_20)):
         raise ValueError(f"Could not calculate valid moving averages for {normalized_symbol}.")
+    from long_indicator import ta_rsi
+    rsi_14 = float(ta_rsi(close_series, 14).iloc[-1])
 
     latest_bar = history.index[-1]
     return {
@@ -993,6 +1018,7 @@ def fetch_stock_setup_market_data(
         "atr": atr,
         "ema_10": ema_10,
         "ema_20": ema_20,
+        "rsi_14": round(rsi_14, 2) if math.isfinite(rsi_14) else None,
         "atr_period_days": atr_period,
         "price_source": price_source,
         "price_as_of": str(latest_bar.date()),
@@ -1611,10 +1637,31 @@ def load_tradebook(masterdata_path: Path = MASTERDATA_PATH) -> list[dict[str, An
         workbook.close()
 
 
+def _decode_trade_screenshot(encoded: str) -> tuple[bytes, str]:
+    try:
+        image_bytes = base64.b64decode(encoded.encode("ascii"), validate=True)
+    except (UnicodeEncodeError, binascii.Error, ValueError) as exc:
+        raise TradeRecordValidationError(
+            "The uploaded screenshot is not valid base64 data."
+        ) from exc
+    if not image_bytes or len(image_bytes) > MAX_TRADEBOOK_IMAGE_BYTES:
+        raise TradeRecordValidationError("The screenshot must be no larger than 8 MB.")
+    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return image_bytes, ".png"
+    if image_bytes.startswith(b"\xff\xd8\xff"):
+        return image_bytes, ".jpg"
+    if image_bytes.startswith(b"RIFF") and image_bytes[8:12] == b"WEBP":
+        return image_bytes, ".webp"
+    raise TradeRecordValidationError("Upload a PNG, JPEG, or WebP screenshot.")
+
+
 def save_trade_record(
     trade: TradeRecordCreate,
     masterdata_path: Path | None = None,
     images_path: Path | None = None,
+    *,
+    trade_id: str | None = None,
+    filled_quantity: int | None = None,
 ) -> dict[str, Any]:
     """Validate and save one planned trade and its screenshot."""
     masterdata_path = masterdata_path or MASTERDATA_PATH
@@ -1644,37 +1691,36 @@ def save_trade_record(
     if not math.isfinite(risk_reward_ratio) or risk_reward_ratio <= 0:
         raise TradeRecordValidationError("Risk/reward ratio could not be calculated.")
 
-    try:
-        image_bytes = base64.b64decode(
-            trade.screenshot_base64.encode("ascii"), validate=True
-        )
-    except (UnicodeEncodeError, binascii.Error, ValueError) as exc:
-        raise TradeRecordValidationError(
-            "The uploaded screenshot is not valid base64 data."
-        ) from exc
-    if not image_bytes or len(image_bytes) > MAX_TRADEBOOK_IMAGE_BYTES:
-        raise TradeRecordValidationError("The screenshot must be no larger than 8 MB.")
-    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
-        image_extension = ".png"
-    elif image_bytes.startswith(b"\xff\xd8\xff"):
-        image_extension = ".jpg"
-    elif image_bytes.startswith(b"RIFF") and image_bytes[8:12] == b"WEBP":
-        image_extension = ".webp"
-    else:
-        raise TradeRecordValidationError("Upload a PNG, JPEG, or WebP screenshot.")
-
-    trade_id = uuid.uuid4().hex
-    image_filename = f"{trade_id}{image_extension}"
-    image_path = images_path / image_filename
+    if filled_quantity is not None and (
+        isinstance(filled_quantity, bool) or not isinstance(filled_quantity, int)
+        or filled_quantity <= 0 or trade_id is None or trade.screenshot_base64
+    ):
+        raise TradeRecordValidationError("Invalid confirmed fill details.")
+    trade_id = trade_id or uuid.uuid4().hex
+    image_bytes, image_extension = (
+        _decode_trade_screenshot(trade.screenshot_base64)
+        if trade.screenshot_base64 else (b"", "")
+    )
+    image_filename = f"{trade_id}{image_extension}" if image_bytes else ""
+    image_path = images_path / image_filename if image_filename else None
     temp_path: Path | None = None
     created_at = datetime.now().astimezone().isoformat(timespec="seconds")
     try:
         with MASTERDATA_WRITE_LOCK:
-            images_path.mkdir(parents=True, exist_ok=True)
-            image_path.write_bytes(image_bytes)
+            if image_path is not None:
+                images_path.mkdir(parents=True, exist_ok=True)
+                image_path.write_bytes(image_bytes)
             workbook = load_workbook(masterdata_path)
             try:
                 worksheet = _ensure_tradebook_sheet(workbook)
+                if filled_quantity is not None:
+                    for row in worksheet.iter_rows(min_row=2, values_only=True):
+                        if row[0] == trade_id:
+                            if row[1] != symbol or row[12] != trade.buy_price or row[13] != filled_quantity:
+                                raise TradeRecordValidationError(
+                                    "Existing broker trade does not match the confirmed fill."
+                                )
+                            return {"trade_id": trade_id, "symbol": symbol}
                 worksheet.insert_rows(2)
                 values = [
                     trade_id,
@@ -1689,8 +1735,8 @@ def save_trade_record(
                     image_filename,
                     created_at,
                     trade.target_price,
-                    None,
-                    None,
+                    trade.buy_price if filled_quantity is not None else None,
+                    filled_quantity,
                     None,
                     None,
                     None,
@@ -1702,9 +1748,10 @@ def save_trade_record(
                     cell = worksheet.cell(row=2, column=column, value=value)
                     if isinstance(value, str):
                         cell.data_type = "s"
-                worksheet.cell(row=2, column=10).hyperlink = (
-                    f"../tradebook_images/{image_filename}"
-                )
+                if image_filename:
+                    worksheet.cell(row=2, column=10).hyperlink = (
+                        f"../tradebook_images/{image_filename}"
+                    )
                 worksheet.auto_filter.ref = (
                     f"A1:{chr(64 + len(TRADEBOOK_HEADERS))}{worksheet.max_row}"
                 )
@@ -1721,7 +1768,7 @@ def save_trade_record(
             os.replace(temp_path, masterdata_path)
             temp_path = None
     except Exception:
-        if image_path.exists():
+        if image_path is not None and image_path.exists():
             image_path.unlink()
         raise
     finally:
@@ -1743,6 +1790,64 @@ def save_trade_record(
         "screenshot": image_filename,
         "created_at": created_at,
     }
+
+
+def add_trade_screenshot(
+    trade_id: str,
+    encoded: str,
+    masterdata_path: Path | None = None,
+    images_path: Path | None = None,
+) -> str:
+    """Attach a screenshot to an existing trade that does not already have one."""
+    image_bytes, extension = _decode_trade_screenshot(encoded)
+    masterdata_path = masterdata_path or MASTERDATA_PATH
+    images_path = images_path or TRADEBOOK_IMAGES_PATH
+    image_filename = f"{uuid.uuid4().hex}{extension}"
+    image_path = images_path / image_filename
+    temp_path: Path | None = None
+    created = False
+    try:
+        with MASTERDATA_WRITE_LOCK:
+            workbook = load_workbook(masterdata_path)
+            try:
+                worksheet = _ensure_tradebook_sheet(workbook)
+                headers = {
+                    str(cell.value).strip().casefold(): cell.column
+                    for cell in worksheet[1] if cell.value is not None
+                }
+                row = next(
+                    (row for row in range(2, worksheet.max_row + 1)
+                     if str(worksheet.cell(row, headers["trade id"]).value) == trade_id),
+                    None,
+                )
+                if row is None:
+                    raise TradeRecordNotFoundError("Tradebook record not found.")
+                cell = worksheet.cell(row, headers["screenshot"])
+                if cell.value:
+                    raise TradeScreenshotExistsError("This trade already has a screenshot.")
+                images_path.mkdir(parents=True, exist_ok=True)
+                with image_path.open("xb") as image_file:
+                    created = True
+                    image_file.write(image_bytes)
+                cell.value = image_filename
+                cell.hyperlink = f"../tradebook_images/{image_filename}"
+                with tempfile.NamedTemporaryFile(
+                    dir=masterdata_path.parent, prefix=f".{masterdata_path.stem}-",
+                    suffix=".xlsx", delete=False,
+                ) as temporary_file:
+                    temp_path = Path(temporary_file.name)
+                workbook.save(temp_path)
+            finally:
+                workbook.close()
+            os.replace(temp_path, masterdata_path)
+            temp_path = None
+            created = False
+    finally:
+        if created:
+            image_path.unlink(missing_ok=True)
+        if temp_path:
+            temp_path.unlink(missing_ok=True)
+    return image_filename
 
 
 def record_trade_exit(
@@ -2779,6 +2884,114 @@ def _format_zerodha_amount(value: float | None) -> str:
     return f"₹{value:,.2f}"
 
 
+DAILY_INDICATOR_SCRIPT = """
+<script>
+(() => {
+  const tables = [...document.querySelectorAll("table[data-indicator-endpoint]")];
+  const rowClasses = new Map([
+    ["DOWNTREND", "signal-down"], ["MIXED", "signal-wait"],
+    ["RS_OK_WAIT_RSI", "signal-wait"], ["RSI_OK_WAIT_RS", "signal-wait"],
+    ["BUY", "signal-buy"], ["STRONG_BUY", "signal-strong"]
+  ]);
+  const priorities = {
+    portfolio: new Map([
+      ["DOWNTREND", 0], ["MIXED", 1], ["RS_OK_WAIT_RSI", 1],
+      ["RSI_OK_WAIT_RS", 1], ["BUY", 2], ["STRONG_BUY", 3],
+      ["UP_OR_SIDEWAYS", 4]
+    ]),
+    sector: new Map([
+      ["STRONG_BUY", 0], ["BUY", 1], ["MIXED", 2],
+      ["RS_OK_WAIT_RSI", 2], ["RSI_OK_WAIT_RS", 2],
+      ["UP_OR_SIDEWAYS", 2], ["DOWNTREND", 4]
+    ])
+  };
+  const groups = new Map();
+  for (const table of tables) {
+    for (const body of table.tBodies) {
+      [...body.rows].forEach((row, index) => {
+        row.dataset.indicatorOrder = index;
+        const cell = row.querySelector(".daily-indicator");
+        if (!cell) return;
+        const key = JSON.stringify([cell.dataset.exchange, cell.dataset.symbol]);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(cell);
+      });
+      body.addEventListener("focusout", () => {
+        if (body.dataset.sortPending) setTimeout(() => sortBody(body), 0);
+      });
+    }
+  }
+  function sortBody(body) {
+    const mode = body.closest("table").dataset.indicatorSort;
+    if (!mode) return;
+    if (body.contains(document.activeElement)) {
+      body.dataset.sortPending = "true";
+      return;
+    }
+    delete body.dataset.sortPending;
+    const fallback = mode === "sector" ? 3 : 5;
+    const ranks = priorities[mode];
+    const rows = [...body.rows].sort((a, b) =>
+      (ranks.get(a.dataset.indicatorStatus) ?? fallback)
+        - (ranks.get(b.dataset.indicatorStatus) ?? fallback)
+        || Number(a.dataset.indicatorOrder) - Number(b.dataset.indicatorOrder)
+    );
+    rows.forEach((row, index) => {
+      if (body.rows[index] !== row) body.insertBefore(row, body.rows[index]);
+    });
+  }
+  async function loadIndicator(cells) {
+    cells = cells.filter(cell => cell.isConnected);
+    if (!cells.length) return;
+    const first = cells[0];
+    try {
+      if (!["NSE", "BSE"].includes(first.dataset.exchange))
+        throw new Error("Exchange not provided or unsupported.");
+      const query = new URLSearchParams({
+        symbol: first.dataset.symbol, exchange: first.dataset.exchange
+      });
+      const endpoint = first.closest("table").dataset.indicatorEndpoint;
+      const response = await fetch(`${endpoint}?${query}`);
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || "Indicator unavailable");
+      if (typeof result.status !== "string" || !result.status.trim()
+          || typeof result.as_of !== "string" || !result.as_of)
+        throw new Error("Indicator response is incomplete.");
+      for (const cell of cells) {
+        if (!cell.isConnected) continue;
+        const row = cell.closest("tr");
+        row.dataset.indicatorStatus = result.status;
+        const rowClass = rowClasses.get(result.status);
+        if (rowClass && row.closest("table").dataset.indicatorSort === "portfolio")
+          row.classList.add(rowClass);
+        cell.textContent = result.status.replaceAll("_", " ");
+        const date = document.createElement("small");
+        date.textContent = `Daily · ${result.as_of}` +
+          (result.lookup_symbol !== result.symbol ? ` · using ${result.exchange}:${result.lookup_symbol}` : "");
+        cell.append(date);
+      }
+    } catch (error) {
+      for (const cell of cells) {
+        if (!cell.isConnected) continue;
+        cell.textContent = "Unavailable";
+        cell.title = error.message || "Could not load daily indicator.";
+        cell.classList.add("unavailable");
+      }
+    }
+    for (const body of new Set(cells.filter(cell => cell.isConnected).map(cell => cell.closest("tbody"))))
+      sortBody(body);
+  }
+  const pending = [...groups.values()];
+  async function worker() {
+    while (pending.length) await loadIndicator(pending.shift());
+  }
+  const workerCount = Math.min(2, pending.length);
+  for (let i = 0; i < workerCount; i++) worker();
+})();
+</script>
+"""
+
+
 def _render_zerodha_holding(
     holding: dict[str, Any],
     sector: str,
@@ -2786,6 +2999,7 @@ def _render_zerodha_holding(
 ) -> tuple[str, float | None, float | None]:
     """Render one Kite holding row and return its cost and P&L."""
     symbol = str(holding.get("tradingsymbol") or "").strip().upper()
+    exchange = str(holding.get("exchange") or "").strip().upper()
     company_name = details.get("name", "")
     escaped_name = html.escape(company_name) if company_name else "Name unavailable"
     escaped_sector = html.escape(sector) if sector else "—"
@@ -2815,6 +3029,8 @@ def _render_zerodha_holding(
         f"<td>{escaped_sector}</td><td>{escaped_industry}</td>"
         "<td class='buy-date' title='The original purchase date is not provided "
         "by Zerodha holdings.'>Not provided</td>"
+        f"<td><span class='daily-indicator holding-indicator' data-symbol='{html.escape(symbol, quote=True)}' "
+        f"data-exchange='{html.escape(exchange, quote=True)}'>Loading…</span></td>"
         f"<td><span class='pnl-badge {pnl_class}'>{pnl_label}</span>"
         f"<strong class='pnl-value {pnl_class}'>{pnl_display}</strong></td>"
         "<td><strong class='invested-value'>"
@@ -2832,7 +3048,8 @@ def zerodha_portfolio() -> Response:
         return RedirectResponse("/login", status_code=303)
 
     try:
-        holdings = get_kite_client().holdings()
+        kite_client = get_kite_client()
+        holdings = kite_client.holdings()
     except TokenException:
         return RedirectResponse("/login", status_code=303)
     except KiteException as error:
@@ -2858,6 +3075,29 @@ body {{ margin:0; background:#f4f6fb; color:#17243a;
 </main></body></html>""",
             status_code=502,
         )
+
+    try:
+        margins = kite_client.margins("equity")
+        available = margins.get("available") if isinstance(margins, dict) else None
+        raw_balance = available.get("live_balance") if isinstance(available, dict) else None
+        balance = None if isinstance(raw_balance, bool) else _zerodha_number(raw_balance)
+        if balance is None:
+            balance_display = "Unavailable"
+            balance_note = "Kite did not return a valid equity available balance."
+        else:
+            balance_display = _format_zerodha_amount(balance)
+            balance_note = (
+                "Equity available balance from Kite; this is not necessarily "
+                "withdrawable cash."
+            )
+    except TokenException:
+        return RedirectResponse("/login", status_code=303)
+    except KiteException:
+        balance_display = "Unavailable"
+        balance_note = "Kite could not provide the equity available balance. Please retry."
+    except RequestException:
+        balance_display = "Unavailable"
+        balance_note = "Could not connect to Kite for the equity available balance. Please retry."
 
     active_holdings = []
     for holding in holdings:
@@ -2907,7 +3147,7 @@ body {{ margin:0; background:#f4f6fb; color:#17243a;
 
     if not rows:
         rows.append(
-            "<tr><td class='empty' colspan='7'>No active delivery holdings found.</td></tr>"
+            "<tr><td class='empty' colspan='8'>No active delivery holdings found.</td></tr>"
         )
     invested_display = (
         _format_zerodha_amount(invested_total)
@@ -2930,48 +3170,82 @@ body {{ margin:0; background:#f4f6fb; color:#17243a;
 <meta name="theme-color" content="#101b2d">
 <title>Zerodha Portfolio | Stock Scanner</title>
 <style>
-:root {{ --ink:#17243a; --muted:#758198; --line:#e7ebf1; --accent:#6558e8;
-  --mint:#c5f36b; --paper:#f4f6fb; }}
+:root {{ --ink:#18283d; --muted:#526078; --line:#e5eaf1; --accent:#5749c9;
+  --mint:#c5f36b; --paper:#f3f6fa; }}
 * {{ box-sizing:border-box; }}
 {SITE_NAV_CSS}
-body {{ margin:0; color:var(--ink); background:var(--paper);
+body {{ margin:0; color:var(--ink); background:
+  radial-gradient(ellipse at 92% 6%,#e4e9fa 0,transparent 30%),
+  radial-gradient(ellipse at 3% 35%,#e9f4f0 0,transparent 27%),var(--paper);
   font:15px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }}
 a {{ color:inherit; }}
 .shell {{ max-width:1500px; margin:auto; padding:28px clamp(16px,3vw,42px) 55px; }}
-.topbar {{ display:flex; justify-content:space-between; align-items:center; gap:16px; }}
-.brand {{ display:flex; align-items:center; gap:10px; font-size:12px; font-weight:800; }}
-.brand-mark {{ display:grid; width:35px; height:35px; place-items:center;
-  border-radius:11px; color:var(--mint); background:var(--ink); }}
-.back {{ color:#5f58c2; font-size:12px; font-weight:750; text-decoration:none; }}
-.hero {{ display:flex; justify-content:space-between; align-items:flex-end; gap:24px;
-  margin:23px 0 17px; padding:29px 32px; border-radius:19px; color:white;
-  background:radial-gradient(ellipse at 87% 14%,#414b82 0,transparent 38%),#101b2d;
-  box-shadow:0 16px 38px #1926441f; }}
-.eyebrow {{ color:#b3bad0; font-size:10px; font-weight:800; letter-spacing:1.5px; }}
-h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,39px); line-height:1.15; }}
-.hero p {{ margin:0; color:#c5ccdd; }}
-.count {{ min-width:140px; padding:13px 18px; border:1px solid #ffffff24;
-  border-radius:13px; background:#ffffff0b; text-align:center; }}
-.count strong {{ display:block; color:var(--mint); font-size:28px; line-height:1.1; }}
-.count span {{ color:#c5ccdd; font-size:11px; }}
-.metrics {{ display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin-bottom:18px; }}
-.metric {{ padding:14px 17px; border:1px solid var(--line); border-radius:13px; background:white; }}
-.metric span {{ display:block; color:var(--muted); font-size:11px; }}
-.metric strong {{ display:block; margin-top:3px; font-size:19px; }}
+.hero {{ display:flex; justify-content:space-between; align-items:center; gap:32px;
+  margin:23px 0 16px; padding:34px clamp(24px,3vw,42px); border:1px solid #ffffff1a;
+  border-radius:22px; color:white; background:
+  radial-gradient(ellipse at 85% 4%,#49568a 0,transparent 39%),
+  radial-gradient(ellipse at 50% 140%,#204c50 0,transparent 55%),#101b2d;
+  box-shadow:0 18px 40px #19264420; }}
+.eyebrow {{ color:#c4e68b; font-size:10px; font-weight:800; letter-spacing:1.8px; }}
+h1 {{ margin:9px 0 10px; font-size:clamp(29px,4vw,41px); letter-spacing:-1.3px; line-height:1.13; }}
+.hero p {{ max-width:570px; margin:0; color:#d5dceb; font-size:13px; }}
+.hero-stats {{ display:flex; flex-wrap:wrap; justify-content:flex-end; gap:10px; }}
+.count {{ min-width:145px; padding:16px 20px; border:1px solid #ffffff29;
+  border-radius:15px; background:#ffffff0d; text-align:left; }}
+.count strong {{ display:block; color:#d3f493; font-size:28px; line-height:1.15; }}
+.count.balance strong {{ font-size:22px; white-space:nowrap; }}
+.count span {{ display:block; margin-top:5px; color:#e0e6f2; font-size:11px; }}
+.balance-note {{ max-width:230px; margin-top:6px !important; color:#d5dceb;
+  font-size:10px !important; line-height:1.4; }}
+.actions {{ display:flex; flex-wrap:wrap; gap:10px; margin:0 0 18px; }}
+.action {{ display:inline-flex; align-items:center; min-height:40px; padding:9px 15px;
+  border:1px solid #dfe5ef; border-radius:11px; color:#394962; background:white;
+  font-size:12px; font-weight:750; text-decoration:none; box-shadow:0 4px 12px #25334b08; }}
+.action.primary {{ border-color:#5749c9; color:white; background:#5749c9; }}
+.action:hover {{ border-color:#5749c9; }} .action.primary:hover {{ background:#483bb3; }}
+.action:focus-visible {{ outline:3px solid #a4a0f4; outline-offset:3px; }}
+.metrics {{ display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin-bottom:24px; }}
+.metric {{ padding:18px 20px; border:1px solid var(--line); border-radius:15px; background:white;
+  box-shadow:0 8px 24px #25334b0a; }}
+.metric span {{ display:block; color:var(--muted); font-size:11px; font-weight:650; }}
+.metric strong {{ display:block; margin-top:5px; font-size:21px; letter-spacing:-.4px; }}
 .metric strong.profit {{ color:#26814a; }} .metric strong.loss {{ color:#c04848; }}
-.note {{ margin:0 0 12px; color:var(--muted); font-size:11px; }}
-.table-wrap {{ overflow-x:auto; border:1px solid var(--line); border-radius:14px;
-  background:white; box-shadow:0 6px 18px #25334b08; }}
+.holdings-heading {{ display:flex; justify-content:space-between; align-items:flex-end;
+  flex-wrap:wrap; gap:12px; margin-bottom:14px; }}
+.holdings-heading h2 {{ margin:0 0 3px; font-size:20px; letter-spacing:-.4px; }}
+.holdings-heading p {{ margin:0; color:var(--muted); font-size:12px; }}
+.legend {{ display:flex; flex-wrap:wrap; gap:7px; }}
+.legend span {{ display:inline-flex; align-items:center; gap:6px; padding:5px 9px;
+  border:1px solid var(--line); border-radius:999px; background:#ffffffd9;
+  color:#44516a; font-size:10px; font-weight:700; }}
+.legend i {{ width:9px; height:9px; border-radius:50%; }}
+.legend .down {{ background:#e28c8c; }} .legend .wait {{ background:#dfbd50; }}
+.legend .buy {{ background:#83cda0; }} .legend .strong {{ background:#40ad72; }}
+.note {{ margin:0 0 13px; color:var(--muted); font-size:11px; }}
+.table-wrap {{ overflow-x:auto; border:1px solid #e0e6ef; border-radius:16px;
+  background:white; box-shadow:0 10px 28px #25334b0c; }}
 table {{ width:100%; min-width:1080px; border-collapse:collapse; text-align:left; }}
-th {{ padding:13px 14px; color:#758198; background:#f8f9fc; font-size:10px;
+th {{ padding:15px 14px; color:#64738a; background:#f7f9fc; font-size:10px;
   font-weight:800; letter-spacing:.8px; text-transform:uppercase; }}
-td {{ padding:13px 14px; border-top:1px solid #edf0f5; color:#44516a; vertical-align:middle; }}
-tbody tr:hover {{ background:#fbfcff; }}
+td {{ padding:15px 14px; border-top:1px solid #e9edf3; color:#35445b; vertical-align:middle; }}
+tbody tr {{ transition:background-color .15s ease; }}
+tbody tr:hover {{ background:#f7f9fc; }}
+tbody tr.signal-down {{ background:#fff0ef; }}
+tbody tr.signal-wait {{ background:#fff8df; }}
+tbody tr.signal-buy {{ background:#edf9f1; }}
+tbody tr.signal-strong {{ background:#d8f3e1; }}
+tbody tr.signal-down:hover {{ background:#ffe5e3; }}
+tbody tr.signal-wait:hover {{ background:#fff1c8; }}
+tbody tr.signal-buy:hover {{ background:#def3e5; }}
+tbody tr.signal-strong:hover {{ background:#c7ebd3; }}
 .symbol {{ min-width:105px; font:750 14px ui-monospace,SFMono-Regular,Menlo,monospace; }}
 .symbol a {{ color:#293750; text-decoration:none; }}
 .symbol a:hover {{ color:var(--accent); text-decoration:underline; }}
 .company {{ min-width:175px; font-weight:650; }}
 .buy-date,.quantity {{ color:var(--muted); font-size:10px; white-space:nowrap; }}
+.holding-indicator {{ display:block; min-width:125px; color:#25364c; font-size:11px; font-weight:800; }}
+.holding-indicator small {{ display:block; color:var(--muted); font-size:10px; font-weight:400; }}
+.holding-indicator.unavailable {{ color:#a24444; }}
 .pnl-badge {{ display:inline-flex; margin-right:7px; padding:4px 8px; border:1px solid;
   border-radius:999px; font-size:9px; font-weight:800; white-space:nowrap; }}
 .pnl-badge.profit {{ border-color:#cce8d6; color:#277947; background:#eff9f2; }}
@@ -2981,12 +3255,14 @@ tbody tr:hover {{ background:#fbfcff; }}
 .pnl-value.profit {{ color:#26814a; }} .pnl-value.loss {{ color:#c04848; }}
 .quantity {{ display:block; margin-top:3px; }}
 .empty {{ padding:35px; color:var(--muted); text-align:center; }}
-.footer {{ margin-top:12px; color:#8791a5; font-size:10px; }}
+.footer {{ margin-top:14px; color:var(--muted); font-size:10px; }}
 @media(max-width:650px) {{
   .shell {{ padding:19px 13px 38px; }}
   .hero {{ align-items:flex-start; flex-direction:column; padding:23px 19px; }}
-  .count {{ width:100%; text-align:left; }}
+  .hero-stats {{ width:100%; justify-content:flex-start; }}
+  .count {{ flex:1; text-align:left; }}
   .metrics {{ grid-template-columns:1fr; gap:8px; }}
+  .holdings-heading {{ align-items:flex-start; }}
 }}
 {SYMBOL_COPY_CSS}
 </style></head>
@@ -2995,24 +3271,77 @@ tbody tr:hover {{ background:#fbfcff; }}
 <section class="hero"><div><span class="eyebrow">LIVE DELIVERY HOLDINGS</span>
 <h1>Your Zerodha portfolio</h1>
 <p>Symbols and account values from Kite, enriched with your scanner's company and sector data.</p>
-</div><div class="count"><strong>{len(active_holdings):,}</strong><span>active holdings</span></div></section>
+</div><div class="hero-stats">
+<div class="count"><strong>{len(active_holdings):,}</strong><span>active holdings</span></div>
+<div class="count balance"><strong>{balance_display}</strong><span>equity available balance</span>
+<p class="balance-note">{html.escape(balance_note)}</p></div></div></section>
+<div class="actions"><a class="action primary" href="/investment-review?start=1">Run 4-hour screener and review investments →</a>
+<a class="action" href="/investment-review">View latest investment status</a></div>
 <section class="metrics" aria-label="Portfolio summary">
 <div class="metric"><span>Invested amount</span><strong>{invested_display}</strong></div>
 <div class="metric"><span>Net profit / loss</span>
 <strong class="{pnl_class}">{pnl_display}</strong></div>
 <div class="metric"><span>Stocks in profit</span><strong>{profit_count:,}</strong></div>
 </section>
+<div class="holdings-heading"><div><h2>Delivery holdings</h2>
+<p>Daily indicator signals for your current holdings</p></div>
+<div class="legend" aria-label="Daily indicator color key">
+<span><i class="down" aria-hidden="true"></i>Downtrend</span>
+<span><i class="wait" aria-hidden="true"></i>Mixed / waiting</span>
+<span><i class="buy" aria-hidden="true"></i>Buy</span>
+<span><i class="strong" aria-hidden="true"></i>Strong buy</span>
+</div></div>
 <p class="note">Buy dates are not included in Zerodha's holdings response. Invested amount is
-average price multiplied by active quantity.</p>
-<div class="table-wrap"><table><thead><tr>
+average price multiplied by active quantity. Daily indicator data may be delayed; today's
+candle can change until the market closes. Row colors reflect the daily indicator, not P&amp;L.
+Status is not a sell recommendation.</p>
+<div class="table-wrap"><table data-indicator-sort="portfolio" data-indicator-endpoint="/api/portfolio-indicator"><thead><tr>
 <th scope="col">Symbol</th><th scope="col">Name</th><th scope="col">Sector</th>
-<th scope="col">Industry</th><th scope="col">Buy date</th>
+<th scope="col">Industry</th><th scope="col">Buy date</th><th scope="col">Daily indicator</th>
 <th scope="col">Profit / loss</th><th scope="col">Invested amount</th>
 </tr></thead><tbody>{''.join(rows)}</tbody></table></div>
 <footer class="footer">Holdings and P&amp;L are returned by Zerodha Kite. Names, sectors and industries
 are matched from the local stock master and latest scan data.</footer>
-</main>{SYMBOL_COPY_SCRIPT}</body></html>"""
+</main>
+{DAILY_INDICATOR_SCRIPT}{SYMBOL_COPY_SCRIPT}</body></html>"""
     )
+
+
+@app.get("/api/portfolio-indicator")
+def portfolio_indicator(symbol: str, exchange: str) -> dict[str, str]:
+    """Return the latest daily indicator without blocking the holdings page."""
+    if get_todays_access_token() is None:
+        raise HTTPException(status_code=401, detail="Log in to Zerodha again.")
+    return daily_indicator(symbol, exchange)
+
+
+@app.get("/api/daily-indicator")
+def daily_indicator(symbol: str, exchange: str) -> dict[str, str]:
+    """Return a daily indicator without requiring a Zerodha session."""
+    symbol = symbol.strip().upper()
+    exchange = exchange.strip().upper()
+    if exchange not in {"NSE", "BSE"} or not re.fullmatch(r"[A-Z0-9][A-Z0-9&_-]*", symbol):
+        raise HTTPException(status_code=422, detail="Unsupported exchange or stock symbol.")
+    lookup_symbol = symbol[:-3] if exchange == "NSE" and symbol.endswith("-BE") else symbol
+    try:
+        from long_indicator import run_for_symbol
+
+        result = run_for_symbol(f"{exchange}:{lookup_symbol}", timeframe="1d")
+        if result.empty or "stock_status" not in result.columns:
+            raise ValueError("No daily indicator data was returned.")
+        status = result["stock_status"].iloc[-1]
+        if not isinstance(status, str) or not status.strip():
+            raise ValueError("Insufficient data for a daily indicator.")
+        as_of = pd.Timestamp(result.index[-1])
+        if pd.isna(as_of):
+            raise ValueError("The daily indicator has no valid data date.")
+        return {
+            "symbol": symbol, "lookup_symbol": lookup_symbol, "exchange": exchange,
+            "status": status, "as_of": as_of.date().isoformat(),
+        }
+    except Exception as exc:
+        logging.exception("Could not calculate daily indicator for %s:%s", exchange, symbol)
+        raise HTTPException(status_code=502, detail="Daily indicator unavailable; retry later.") from exc
 
 
 @app.get("/api/sector-summary")
@@ -3021,13 +3350,422 @@ def sector_summary_api() -> JSONResponse:
     return JSONResponse(content=build_sector_summary())
 
 
+def _save_investment_fill(item: dict[str, Any], batch: dict[str, Any]) -> None:
+    price = float(item["fill_price"])
+    stop = float(item["stop"])
+    quantity = int(item["fill_quantity"])
+    trade = TradeRecordCreate(
+        symbol=item["symbol"], buy_price=price, target_price=price + 2 * (price - stop),
+        sector=item["sector"], industry=item["industry"], stop_loss=stop,
+        investment_amount=price * quantity, buy_date=date.fromisoformat(item["fill_date"]),
+        notes=(f"{item['notes']} Kite buy order: {item['order_id']}; "
+               f"scan: {batch['scan_key']}; starting cash: {batch['balance']:.2f}."),
+    )
+    save_trade_record(trade, trade_id=f"kite-{item['order_id']}", filled_quantity=quantity)
+
+
+_investment_monitor_stop = threading.Event()
+_investment_monitor_thread: threading.Thread | None = None
+
+
+def start_investment_monitor() -> None:
+    import investment_workflow
+
+    global _investment_monitor_thread
+    if _investment_monitor_thread is not None and _investment_monitor_thread.is_alive():
+        return
+    _investment_monitor_stop.clear()
+
+    def run_monitor() -> None:
+        while not _investment_monitor_stop.is_set():
+            try:
+                investment_workflow.monitor_once(get_kite_client, _save_investment_fill)
+            except Exception:
+                logging.exception("Investment monitor failed; check the dashboard and Kite.")
+            _investment_monitor_stop.wait(5)
+
+    _investment_monitor_thread = threading.Thread(target=run_monitor, name="investment-monitor", daemon=True)
+    _investment_monitor_thread.start()
+
+
+def stop_investment_monitor() -> None:
+    _investment_monitor_stop.set()
+    if _investment_monitor_thread is not None:
+        _investment_monitor_thread.join(timeout=10)
+
+
+def _require_same_origin(request: Request) -> None:
+    if request.headers.get("origin") != str(request.base_url).rstrip("/"):
+        raise HTTPException(status_code=403, detail="A same-origin dashboard request is required.")
+
+
+class InvestmentApproval(BaseModel):
+    symbols: list[str] = Field(min_length=1)
+    discount: float = Field(ge=0, lt=100)
+
+
+class InvestmentPreparation(BaseModel):
+    scan_run_id: int = Field(ge=1)
+
+
+@app.post("/api/investment/signals")
+def run_investment_signals(request: Request) -> dict[str, Any]:
+    import investment_workflow
+
+    _require_same_origin(request)
+    try:
+        run_id, _, _ = investment_workflow.run_scan()
+        return investment_workflow.scan_details(run_id)
+    except Exception as exc:
+        logging.exception("Could not run investment screener")
+        raise HTTPException(status_code=400, detail=f"Scan failed: {exc}") from exc
+
+
+@app.get("/api/investment/signals/latest")
+def latest_investment_signals() -> dict[str, Any]:
+    import investment_workflow
+
+    return investment_workflow.latest_scan_details()
+
+
+@app.post("/api/investment/prepare")
+def prepare_investment_review(preparation: InvestmentPreparation, request: Request) -> dict[str, Any]:
+    import investment_workflow
+
+    _require_same_origin(request)
+    try:
+        return investment_workflow.create_review(
+            get_kite_client(), fetch_stock_setup_market_data, load_application_settings(),
+            load_latest_stock_classifications, load_stock_details_lookup,
+            scan_run_id=preparation.scan_run_id,
+        )
+    except Exception as exc:
+        logging.exception("Could not prepare investment review")
+        raise HTTPException(status_code=400, detail=f"Could not prepare buy review: {exc}") from exc
+
+
+@app.post("/api/investment/scan")
+def run_investment_scan(request: Request) -> dict[str, Any]:
+    import investment_workflow
+
+    _require_same_origin(request)
+    try:
+        return investment_workflow.create_review(
+            get_kite_client(), fetch_stock_setup_market_data, load_application_settings(),
+            load_latest_stock_classifications, load_stock_details_lookup,
+        )
+    except Exception as exc:
+        logging.exception("Could not prepare investment review")
+        raise HTTPException(status_code=400, detail=f"Could not prepare review: {exc}") from exc
+
+
+@app.get("/api/investment/latest")
+def latest_investment_batch() -> dict[str, Any]:
+    import investment_workflow
+
+    db = investment_workflow.connect()
+    try:
+        row = db.execute(
+            "SELECT id FROM investment_batches ORDER BY "
+            "CASE WHEN state IN ('active','halted') THEN 0 ELSE 1 END, created_at DESC, rowid DESC LIMIT 1"
+        ).fetchone()
+    finally:
+        db.close()
+    return investment_workflow.get_batch(row["id"]) if row else {}
+
+
+@app.get("/api/investment/{batch_id}")
+def investment_batch_status(batch_id: str) -> dict[str, Any]:
+    import investment_workflow
+
+    try:
+        return investment_workflow.get_batch(batch_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/investment/{batch_id}/approve")
+def approve_investment_batch(
+    batch_id: str, approval: InvestmentApproval, request: Request
+) -> dict[str, Any]:
+    import investment_workflow
+
+    _require_same_origin(request)
+    try:
+        return investment_workflow.approve_batch(
+            get_kite_client(), batch_id, approval.symbols, approval.discount
+        )
+    except Exception as exc:
+        logging.exception("Could not approve investment batch")
+        raise HTTPException(status_code=400, detail=f"Could not approve batch: {exc}") from exc
+
+
+@app.post("/api/investment/{batch_id}/close")
+def close_investment_batch(batch_id: str, request: Request) -> dict[str, Any]:
+    import investment_workflow
+
+    _require_same_origin(request)
+    try:
+        return investment_workflow.close_batch(batch_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/investment-review", response_class=HTMLResponse)
+def investment_review_page() -> HTMLResponse:
+    return HTMLResponse("""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4-hour investment review</title>
+<style>
+body {font:15px/1.5 system-ui,sans-serif;background:#f4f6fb;color:#17243a;margin:0}
+main {max-width:1400px;margin:auto;padding:25px} section {background:white;border-radius:12px;padding:20px;margin:15px 0}
+button {background:#6558e8;color:white;border:0;border-radius:7px;padding:10px 15px;cursor:pointer}
+button:disabled {opacity:.5;cursor:not-allowed} table {border-collapse:collapse;width:100%;min-width:1000px}
+td,th {border-bottom:1px solid #ddd;padding:8px;text-align:left} .scroll {overflow:auto}
+.warning {background:#fff3dc} .error {color:#a12727} a {color:#5549cb}
+.scan-errors {background:#fff3dc;border-radius:8px;padding:12px 16px;margin-top:12px}
+.scan-errors[hidden] {display:none} .scan-errors ul {margin-bottom:0}
+input[type=number] {width:75px} .muted {color:#59667b}
+.scan-progress {display:flex;align-items:center;gap:10px;margin-top:12px;color:#5148b5}
+.scan-progress[hidden] {display:none}
+.spinner {width:20px;height:20px;border:3px solid #ddd9fa;border-top-color:#6558e8;
+  border-radius:50%;animation:spin 0.8s linear infinite}
+@keyframes spin {to {transform:rotate(360deg)}}
+@media (prefers-reduced-motion: reduce) {.spinner {animation:none}}
+</style></head><body><main>
+<a href="/zerodha-portfolio">← Zerodha portfolio</a><h1>4-hour investment review</h1>
+<section class="warning"><strong>Real money and protection:</strong>
+Approval submits real market buy orders sequentially. Prices, fees and gaps can exceed estimates;
+neither the 1% estimate nor a GTT limit guarantees a maximum loss or execution.
+The app and computer must stay running and connected; log in to Zerodha daily.
+GTT sell authorization may be required. Check Kite if monitoring stops, a fill is partial,
+or protection is uncertain. Forming 4-hour signals can change; completed fallback candles
+can be up to three calendar days old.
+<strong>BSE holdings, positions and orders are not checked for duplicate investments.
+Check them in Kite before approving any buy.</strong></section>
+<section><button id="scan">Run 4-hour screener</button>
+<div id="scan-progress" class="scan-progress" role="status" hidden>
+<span class="spinner" aria-hidden="true"></span><span>Scanning stocks…</span></div>
+<p id="scan-message" aria-live="polite"></p>
+<div id="signals" hidden><h2>BUY and STRONG BUY signals</h2>
+<p id="signal-summary"></p>
+<div class="scroll"><table><thead><tr><th>Symbol</th><th>Signal</th><th>Signal candle (IST)</th>
+</tr></thead><tbody id="signal-items"></tbody></table></div>
+<p>Signals only: holdings, account balance and buy eligibility have not been checked.</p>
+<button id="prepare">Prepare buy review</button></div>
+<div id="scan-errors" class="scan-errors" role="status" hidden>
+<strong>Some stocks could not be scanned and are excluded from this review.</strong>
+<ul id="scan-error-list"></ul></div></section>
+<section><h2>Buy review and order status</h2>
+<p id="message" aria-live="polite"></p><div id="summary"></div>
+<p id="review-warning" class="error" hidden>This buy review is from a different scan. Prepare a new review before buying.</p>
+<div class="scroll"><table><thead><tr><th>Approve</th><th>Symbol</th>
+<th>Signal</th><th>Signal candle (IST)</th><th>Quote</th><th>Daily ATR</th><th>Stop</th><th>GTT sell limit</th><th>Target 2:1</th>
+<th>Shares</th><th>Estimated cost</th><th>Order / GTT status</th></tr></thead>
+<tbody id="items"></tbody></table></div>
+<p>GTT sell-limit discount below trigger: <input id="discount" type="number" min="0"
+max="99.99" step="0.1" value="2"> %</p>
+<p id="total"></p><button id="approve" disabled>Confirm selected real buy orders</button>
+<button id="close" hidden>Stop monitoring after manual Kite check</button>
+<p class="muted">Stop and target are calculated values, not guaranteed fills. A target order is not placed.
+Only a single stop-loss GTT is placed after a confirmed full buy. Results show the last observed status.</p>
+</section></main>
+<script>
+let batch = null; let latestScan = null; let timer = null; let scanning = false; let preparing = false;
+const message = document.getElementById("message");
+const scanMessage = document.getElementById("scan-message");
+const items = document.getElementById("items");
+const approve = document.getElementById("approve");
+const closeBatch = document.getElementById("close");
+const scan = document.getElementById("scan");
+const prepare = document.getElementById("prepare");
+const scanProgress = document.getElementById("scan-progress");
+const scanErrors = document.getElementById("scan-errors");
+const scanErrorList = document.getElementById("scan-error-list");
+const discountInput = document.getElementById("discount");
+const money = x => Number(x).toLocaleString("en-IN", {minimumFractionDigits:2,maximumFractionDigits:2});
+function updateTotal() {
+  const selected = [...document.querySelectorAll(".selection:checked")];
+  const total = selected.reduce((sum, el) => sum + Number(el.dataset.cost), 0);
+  document.getElementById("total").textContent = `Selected: ${selected.length} | Estimated cost: ₹${money(total)}`;
+  const differentScan = !!(latestScan && batch && batch.scan_run_id !== latestScan.id && batch.state === "review");
+  document.getElementById("review-warning").hidden = !differentScan;
+  approve.disabled = scanning || preparing || differentScan || !batch || batch.state !== "review" || !selected.length || total > batch.balance;
+  for (const cell of document.querySelectorAll(".gtt-limit")) {
+    const discount = Number(discountInput.value);
+    if (!discountInput.value || discount < 0 || discount >= 100) {
+      cell.textContent = "Invalid discount"; approve.disabled = true; continue;
+    }
+    const tick = Number(cell.dataset.tick);
+    cell.textContent = money(Math.floor((Number(cell.dataset.stop) * (1 - discount / 100) + 1e-10) / tick) * tick);
+  }
+}
+discountInput.addEventListener("input", updateTotal);
+function render(data) {
+  batch = data; items.replaceChildren();
+  document.getElementById("summary").textContent =
+    `Scan ${data.scan_key} | Starting cash ₹${money(data.balance)} | 1% risk budget per stock ₹${money(data.balance * .01)} | Batch: ${data.state}`;
+  message.textContent = data.error || (data.items.length ? "" : "No BUY or STRONG_BUY signals among successfully scanned stocks.");
+  message.className = data.error ? "error" : "";
+  closeBatch.hidden = !["active","halted"].includes(data.state);
+  for (const item of data.items) {
+    const row = document.createElement("tr"); const selectCell = document.createElement("td");
+    const checkbox = document.createElement("input"); checkbox.type = "checkbox"; checkbox.className = "selection";
+    checkbox.value = item.symbol; checkbox.dataset.cost = item.price * item.quantity;
+    checkbox.disabled = data.state !== "review" || item.state !== "review";
+    checkbox.checked = data.state !== "review" && !!item.selected;
+    checkbox.addEventListener("change", updateTotal); selectCell.append(checkbox); row.append(selectCell);
+    const candle = item.candle_start && item.candle_state
+      ? `${item.candle_start.replace("T", " ").slice(0, 16)} · ${item.candle_state}` : "Unavailable";
+    for (const value of [item.symbol,item.signal,candle,money(item.price),money(item.atr),money(item.stop)]) {
+      const cell = document.createElement("td"); cell.textContent = value; row.append(cell);
+    }
+    const limit = document.createElement("td");
+    if (item.state === "review" && item.tick > 0) {
+      limit.className = "gtt-limit"; limit.dataset.stop = item.stop; limit.dataset.tick = item.tick;
+    } else if (item.tick > 0) {
+      limit.textContent = money(Math.floor((item.stop * (1 - data.discount / 100) + 1e-10) / item.tick) * item.tick);
+    } else { limit.textContent = "—"; }
+    row.append(limit);
+    const target = item.fill_price > item.stop ? item.fill_price + 2 * (item.fill_price - item.stop) : item.target;
+    for (const value of [
+        money(target),item.quantity,money(item.price * item.quantity),
+        [item.state,item.order_id && `buy ${item.order_id}`,
+         item.fill_quantity && `filled ${item.fill_quantity} @ ₹${money(item.fill_price)}`,
+         item.gtt_id && `GTT ${item.gtt_id}`,item.error].filter(Boolean).join(" · ")]) {
+      const cell = document.createElement("td"); cell.textContent = value; row.append(cell);
+    }
+    items.append(row);
+  }
+  updateTotal();
+}
+function renderSignals(data) {
+  latestScan = data;
+  document.getElementById("signals").hidden = false;
+  document.getElementById("signal-summary").textContent =
+    `Scan time: ${data.scanned_at.replace("T", " ")} | ${data.signals.length} matching stocks | ${data.state}`;
+  const rows = document.getElementById("signal-items"); rows.replaceChildren();
+  for (const item of data.signals) {
+    const row = document.createElement("tr");
+    const candle = item.candle_start && item.candle_state
+      ? `${item.candle_start.replace("T", " ").slice(0, 16)} · ${item.candle_state}` : "Unavailable";
+    for (const value of [item.symbol, item.status, candle]) {
+      const cell = document.createElement("td"); cell.textContent = value; row.append(cell);
+    }
+    rows.append(row);
+  }
+  prepare.disabled = scanning || preparing || !data.signals.length;
+  scanErrors.hidden = !data.errors.length; scanErrorList.replaceChildren();
+  for (const error of data.errors) {
+    const entry = document.createElement("li"); entry.textContent = `${error.symbol}: ${error.error}`;
+    scanErrorList.append(entry);
+  }
+  updateTotal();
+}
+async function request(url, options) {
+  const response = await fetch(url, options); const data = await response.json();
+  if (!response.ok) throw new Error(data.detail || "Request failed."); return data;
+}
+async function refresh() {
+  try {
+    const data = await request(batch ? `/api/investment/${encodeURIComponent(batch.id)}` : "/api/investment/latest");
+    if (data.id) render(data); else message.textContent = "No investment review yet.";
+  } catch (error) { message.textContent = error.message; message.className = "error"; }
+}
+scan.addEventListener("click", async () => {
+  scanning = true; scanProgress.hidden = false; scan.disabled = true; prepare.disabled = true;
+  updateTotal();
+  scanMessage.className = "";
+  scanMessage.textContent = "Scanning stocks. This may take several minutes; no orders will be placed.";
+  try {
+    const data = await request("/api/investment/signals", {method:"POST"}); renderSignals(data);
+    scanMessage.textContent = data.signals.length ? "Scan complete." : "No BUY or STRONG BUY signals among successfully scanned stocks.";
+    history.replaceState(null, "", "/investment-review");
+  } catch (error) {
+    scanMessage.textContent = `${error.message}${latestScan ? " The previous scan is still displayed below." : ""}`;
+    scanMessage.className = "error";
+  }
+  finally {
+    scanning = false; scanProgress.hidden = true; scan.disabled = false;
+    prepare.disabled = preparing || !latestScan || !latestScan.signals.length;
+    updateTotal();
+  }
+});
+prepare.addEventListener("click", async () => {
+  if (!latestScan) return;
+  preparing = true; prepare.disabled = true; scan.disabled = true;
+  updateTotal();
+  scanMessage.className = ""; scanMessage.textContent = "Preparing buy review; no orders will be placed.";
+  try {
+    const data = await request("/api/investment/prepare", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({scan_run_id:latestScan.id})
+    });
+    render(data); scanMessage.textContent = "Buy review ready. Review and confirm separately to place orders.";
+  } catch (error) {
+    scanMessage.textContent = `${error.message} Scan signals remain available above; no orders were placed.`;
+    scanMessage.className = "error";
+  } finally {
+    preparing = false; scan.disabled = false; prepare.disabled = !latestScan.signals.length;
+    updateTotal();
+  }
+});
+approve.addEventListener("click", async () => {
+  const symbols = [...document.querySelectorAll(".selection:checked")].map(el => el.value);
+  if (!confirm(`Submit real buy orders for ${symbols.join(", ")}? Market prices can change. BSE holdings, positions and orders are not checked for duplicates; check Kite first.`)) return;
+  approve.disabled = true;
+  try {
+    const data = await request(`/api/investment/${encodeURIComponent(batch.id)}/approve`, {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({symbols,discount:Number(document.getElementById("discount").value)})
+    }); render(data);
+  } catch (error) { message.textContent = error.message; message.className = "error"; updateTotal(); }
+});
+closeBatch.addEventListener("click", async () => {
+  if (!confirm("Have you checked every buy and GTT in Kite and taken responsibility for any pending or unprotected shares? This stops monitoring and does not cancel broker orders.")) return;
+  closeBatch.disabled = true;
+  try { render(await request(`/api/investment/${encodeURIComponent(batch.id)}/close`, {method:"POST"})); }
+  catch (error) { message.textContent = error.message; message.className = "error"; }
+  finally { closeBatch.disabled = false; }
+});
+async function loadLatestSignals() {
+  try {
+    const data = await request("/api/investment/signals/latest");
+    if (data.id && !scanning && !latestScan) renderSignals(data);
+  } catch (error) { scanMessage.textContent = error.message; scanMessage.className = "error"; }
+}
+refresh();
+if (new URLSearchParams(location.search).get("start") === "1") scan.click(); else loadLatestSignals();
+timer = setInterval(() => { if (!scanning && batch && batch.state === "active") refresh(); }, 5000);
+</script></body></html>""")
+
+
 def _render_tradebook_row(trade: dict[str, Any]) -> str:
     """Render one planned position, its exit fills, and its chart screenshot."""
     symbol = str(trade["symbol"])
     trade_id = str(trade["trade_id"])
     escaped_trade_id = html.escape(trade_id, quote=True)
-    screenshot = str(trade["screenshot"])
+    screenshot = str(trade.get("screenshot") or "")
     screenshot_url = f"/tradebook-images/{quote(screenshot, safe='')}"
+    screenshot_action = (
+        f"<a class='screenshot-link' href='{screenshot_url}' target='_blank' "
+        "rel='noopener noreferrer' "
+        f"aria-label='View {html.escape(symbol, quote=True)} TradingView screenshot'>"
+        f"<img src='{screenshot_url}' alt='TradingView setup for "
+        f"{html.escape(symbol, quote=True)}' loading='lazy'>"
+        "<span>Chart setup</span></a>"
+        if screenshot else (
+            f"<form class='trade-screenshot-form' data-trade-id='{escaped_trade_id}'>"
+            f"<a class='chart-open-button' href='https://www.tradingview.com/chart/?symbol={quote(f'NSE:{symbol}', safe='')}' "
+            "target='_blank' rel='noopener noreferrer'>Open NSE chart on TradingView</a> "
+            "<button class='capture-chart-button' type='button'>Capture chart</button>"
+            "<small>Set up the chart, return here, and select its tab or window to capture.</small>"
+            "<label>Or upload a screenshot "
+            "<input name='screenshot' type='file' accept='image/png,image/jpeg,image/webp' required>"
+            "</label><button type='submit'>Add screenshot</button> "
+            "<span class='screenshot-status' aria-live='polite'></span></form>"
+        )
+    )
     ratio = float(trade["risk_reward_ratio"])
     target_price = trade.get("target_price")
     target_display = (
@@ -3179,12 +3917,7 @@ def _render_tradebook_row(trade: dict[str, Any]) -> str:
         f"<div class='trade-symbol'>{_render_tradingview_link(symbol, 'trade-symbol-link')}</div>"
         "</div><div class='trade-card-tools'>"
         f"{status_cell}"
-        f"<a class='screenshot-link' href='{screenshot_url}' target='_blank' "
-        "rel='noopener noreferrer' "
-        f"aria-label='View {html.escape(symbol, quote=True)} TradingView screenshot'>"
-        f"<img src='{screenshot_url}' alt='TradingView setup for "
-        f"{html.escape(symbol, quote=True)}' loading='lazy'>"
-        "<span>Chart setup</span></a></div></header>"
+        f"{screenshot_action}</div></header>"
         "<div class='trade-card-phases'><section class='trade-phase'><header class='phase-heading'>"
         "<h3>Trade plan</h3><span>ENTRY SETUP</span></header>"
         f"<div class='trade-metrics-grid plan-grid'>{plan_metrics}</div></section>"
@@ -3319,12 +4052,21 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
 .trade-symbol-link:hover {{ color:#5549cb; text-decoration:underline; }}
 .trade-symbol .copy-symbol-button {{ vertical-align:middle; }}
 .trade-symbol .copy-symbol-status {{ color:#237a46; }}
-.trade-card-tools {{ display:flex; align-items:center; gap:13px; flex:none; }}
+.trade-card-tools {{ display:flex; align-items:center; flex-wrap:wrap; gap:13px; flex:none; min-width:0; }}
 .screenshot-link {{ display:flex; align-items:center; gap:8px; color:#5f58c2;
   font-size:10px; font-weight:750; text-decoration:none; }}
 .screenshot-link img {{ width:68px; height:45px; object-fit:cover;
   border:1px solid #dce2ed; border-radius:7px; background:#f4f6fb; }}
 .screenshot-link:hover img {{ border-color:#9289ed; }}
+.trade-screenshot-form {{ display:grid; gap:5px; width:min(100%,370px); min-width:0;
+  color:#526078; font-size:11px; }}
+.trade-screenshot-form small {{ color:#65728a; }}
+.trade-screenshot-form button,.chart-open-button {{ padding:6px 9px; border:1px solid #d8d4f7;
+  border-radius:7px; color:#5148b5; background:#f8f7ff; font:inherit; font-weight:750;
+  cursor:pointer; text-align:center; text-decoration:none; }}
+.trade-screenshot-form button:disabled {{ opacity:.6; cursor:wait; }}
+.trade-screenshot-form input {{ max-width:100%; }}
+.screenshot-status {{ color:#9a3434; overflow-wrap:anywhere; }}
 .trade-card-phases {{ display:grid; grid-template-columns:minmax(0,1.08fr) minmax(0,.92fr);
   gap:13px; margin-top:13px; align-items:stretch; }}
 .trade-phase {{ min-width:0; padding:15px; border:1px solid #d3e0f3;
@@ -3475,8 +4217,8 @@ step="any" placeholder="Amount to deploy" required></div>
 required></div>
 <div class="field field-wide"><label for="screenshot">TradingView screenshot</label>
 <input id="screenshot" name="screenshot" class="file-input" type="file"
-accept="image/png,image/jpeg,image/webp" required>
-<small>PNG, JPEG or WebP; maximum 8 MB. Saved locally in tradebook_images/.</small></div>
+accept="image/png,image/jpeg,image/webp">
+<small>Optional; add later if needed. PNG, JPEG or WebP; maximum 8 MB.</small></div>
 <div class="field field-wide"><label for="notes">Entry notes</label>
 <textarea id="notes" name="notes" maxlength="4000"
 placeholder="Write your reasons for the trade and any relevant market context."></textarea>
@@ -3553,7 +4295,7 @@ if (fromSetupPurchase) {{
     "Required for a purchase from a saved setup · maximum 4,000 characters.";
   saveButton.textContent = "Save purchase to tradebook";
   formStatus.textContent =
-    "Setup details are prefilled. Confirm sector and industry, attach the TradingView screenshot, and add entry notes.";
+    "Setup details are prefilled. Confirm sector and industry, and add entry notes. A screenshot can be attached now or later.";
   updateRiskReward();
 }}
 const imageToBase64 = file => new Promise((resolve, reject) => {{
@@ -3562,6 +4304,84 @@ const imageToBase64 = file => new Promise((resolve, reject) => {{
   reader.onerror = () => reject(new Error("Could not read the screenshot file."));
   reader.readAsDataURL(file);
 }});
+async function saveTradeScreenshot(form, file) {{
+  if (!file || file.size > 8 * 1024 * 1024) {{
+    throw new Error("Choose a screenshot no larger than 8 MB.");
+  }}
+  const response = await fetch(
+    `/api/tradebook/${{encodeURIComponent(form.dataset.tradeId)}}/screenshot`,
+    {{
+      method: "POST",
+      headers: {{ "Content-Type": "application/json" }},
+      body: JSON.stringify({{screenshot_base64: await imageToBase64(file)}})
+    }}
+  );
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.detail || "Could not save screenshot.");
+  window.location.reload();
+}}
+for (const form of document.querySelectorAll(".trade-screenshot-form")) {{
+  const status = form.querySelector(".screenshot-status");
+  const button = form.querySelector("button[type='submit']");
+  const capture = form.querySelector(".capture-chart-button");
+  function setBusy(busy) {{ button.disabled = busy; capture.disabled = busy; }}
+  form.addEventListener("submit", async event => {{
+    event.preventDefault();
+    const file = form.elements.screenshot.files[0];
+    setBusy(true);
+    status.textContent = "Saving screenshot...";
+    try {{
+      await saveTradeScreenshot(form, file);
+    }} catch (error) {{
+      status.textContent = error.message || "Could not save screenshot.";
+      setBusy(false);
+    }}
+  }});
+  capture.addEventListener("click", async () => {{
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {{
+      status.textContent = "Tab capture is not supported in this browser; upload a screenshot instead.";
+      return;
+    }}
+    let stream;
+    setBusy(true);
+    status.textContent = "Select the TradingView chart tab or window.";
+    try {{
+      stream = await navigator.mediaDevices.getDisplayMedia({{video: true, audio: false}});
+      const video = document.createElement("video");
+      video.muted = true;
+      video.playsInline = true;
+      video.srcObject = stream;
+      await new Promise((resolve, reject) => {{
+        const timer = setTimeout(() => reject(new Error("No chart frame arrived; please try again.")), 10000);
+        video.play().then(
+          () => {{ clearTimeout(timer); resolve(); }},
+          error => {{ clearTimeout(timer); reject(error); }}
+        );
+      }});
+      if (!video.videoWidth || !video.videoHeight) throw new Error("No chart frame was available.");
+      const canvas = document.createElement("canvas");
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      const context = canvas.getContext("2d");
+      if (!context) throw new Error("Could not capture the selected window.");
+      context.drawImage(video, 0, 0);
+      stream.getTracks().forEach(track => track.stop());
+      stream = null;
+      video.srcObject = null;
+      const image = await new Promise(resolve => canvas.toBlob(resolve, "image/png"));
+      if (!image) throw new Error("Could not create the screenshot.");
+      status.textContent = "Saving captured screenshot...";
+      await saveTradeScreenshot(form, image);
+    }} catch (error) {{
+      status.textContent = error.name === "NotAllowedError"
+        ? "Capture cancelled. Select the TradingView tab or upload a screenshot."
+        : (error.message || "Could not capture screenshot.");
+      setBusy(false);
+    }} finally {{
+      if (stream) stream.getTracks().forEach(track => track.stop());
+    }}
+  }});
+}}
 for (const form of document.querySelectorAll(".trade-exit-form")) {{
   form.addEventListener("submit", async event => {{
     event.preventDefault();
@@ -3605,7 +4425,7 @@ tradeForm.addEventListener("submit", async event => {{
   event.preventDefault();
   formStatus.classList.remove("error");
   const screenshot = document.getElementById("screenshot").files[0];
-  if (!screenshot || screenshot.size > 8 * 1024 * 1024) {{
+  if (screenshot && screenshot.size > 8 * 1024 * 1024) {{
     formStatus.textContent = "Choose a screenshot no larger than 8 MB.";
     formStatus.classList.add("error");
     return;
@@ -3623,7 +4443,7 @@ tradeForm.addEventListener("submit", async event => {{
       investment_amount: Number(document.getElementById("investment-amount").value),
       buy_date: document.getElementById("buy-date").value,
       notes: document.getElementById("notes").value,
-      screenshot_base64: await imageToBase64(screenshot)
+      screenshot_base64: screenshot ? await imageToBase64(screenshot) : ""
     }};
     const response = await fetch("/api/tradebook", {{
       method: "POST",
@@ -3672,6 +4492,25 @@ def add_tradebook_exit(
     except (OSError, ValueError) as exc:
         raise HTTPException(
             status_code=500, detail=f"Could not save the exit fill: {exc}"
+        ) from exc
+
+
+@app.post("/api/tradebook/{trade_id}/screenshot")
+def attach_tradebook_screenshot(
+    trade_id: str, screenshot: TradeScreenshotCreate
+) -> dict[str, str]:
+    try:
+        filename = add_trade_screenshot(trade_id, screenshot.screenshot_base64)
+        return {"screenshot": filename}
+    except TradeRecordNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except TradeScreenshotExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except TradeRecordValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Could not save the screenshot: {exc}"
         ) from exc
 
 
@@ -3802,6 +4641,8 @@ def invested_stocks() -> HTMLResponse:
             "<td class='investment-market-cap'>"
             f"<span class='market-cap-pill {cap_class}'>"
             f"{escaped_market_cap}</span></td>"
+            f"<td><span class='daily-indicator shortlist-indicator' data-symbol='{escaped_symbol}' "
+            "data-exchange='NSE'>Loading…</span></td>"
             "<td class='investment-notes'><form class='investment-note-form' "
             f"data-symbol='{escaped_symbol}'>"
             f"<textarea class='investment-note-input' rows='2' "
@@ -3825,10 +4666,10 @@ def invested_stocks() -> HTMLResponse:
             "<details class='investment-sector-group' open>"
             f"<summary class='investment-sector-heading'>{escaped_sector}</summary>"
             "<div class='investment-sector-table-wrap'>"
-            "<table class='investment-table'><thead><tr>"
+            "<table class='investment-table' data-indicator-endpoint='/api/daily-indicator'><thead><tr>"
             '<th scope="col">S. No</th><th scope="col">Symbol</th>'
             '<th scope="col">Company name</th><th scope="col">Industry</th>'
-            '<th scope="col">Market cap</th><th scope="col">Notes</th>'
+            '<th scope="col">Market cap</th><th scope="col">Daily indicator</th><th scope="col">Notes</th>'
             '<th scope="col">Invest</th></tr></thead>'
             f"<tbody>{''.join(sector_rows)}</tbody></table></div></details>"
         )
@@ -3895,7 +4736,7 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
 .investment-sector-group[open] > .investment-sector-heading::before {{
   transform:rotate(45deg); }}
 .investment-sector-table-wrap {{ overflow-x:auto; }}
-.investment-table {{ width:100%; min-width:1200px; border-collapse:collapse; text-align:left; }}
+.investment-table {{ width:100%; min-width:1350px; border-collapse:collapse; text-align:left; }}
 .investment-table th {{ padding:13px 15px; color:#758198; background:#f8f9fc;
   font-size:10px; font-weight:800; letter-spacing:.8px; text-transform:uppercase; }}
 .investment-table td {{ padding:12px 15px; border-top:1px solid #edf0f5;
@@ -3907,6 +4748,9 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
 .investment-company-name {{ width:18%; font-weight:650; }}
 .investment-industry {{ width:13%; }}
 .investment-market-cap {{ width:9%; }}
+.shortlist-indicator {{ display:block; min-width:140px; color:#25364c; font-size:11px; font-weight:800; }}
+.shortlist-indicator small {{ display:block; color:#526078; font-size:10px; font-weight:400; }}
+.shortlist-indicator.unavailable {{ color:#a24444; }}
 .market-cap-pill {{ display:inline-flex; padding:5px 9px; border:1px solid #dfe4ed;
   border-radius:999px; color:#64718a; background:#f7f8fc; font-size:10px;
   font-weight:750; white-space:nowrap; }}
@@ -3955,7 +4799,8 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
 </div><div class="invest-total"><strong id="invested-count">{len(ordered_symbols):,}</strong>
 <span>Short Listed stocks</span></div></section>
 <section class="invest-toolbar"><div><h2>Investment list</h2>
-<p>Sector and market cap reflect each stock's latest classified scan.</p></div>
+<p>Sector and market cap reflect each stock's latest classified scan. Daily indicator data
+may be delayed or change during market hours and is not a buy or sell recommendation.</p></div>
 <div class="invest-toolbar-actions">
 {render_copy_button(",".join(ordered_symbols), label="Copy all symbols", text="Copy symbols")}
 </div></section>
@@ -4042,7 +4887,7 @@ for (const checkbox of document.querySelectorAll(".investment-toggle")) {{
     }}
   }});
 }}
-</script>{SYMBOL_COPY_SCRIPT}</body></html>"""
+</script>{DAILY_INDICATOR_SCRIPT}{SYMBOL_COPY_SCRIPT}</body></html>"""
     )
 
 
@@ -5426,24 +6271,7 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
             continue
         stock_rows = []
 
-        def stock_sort_key(symbol: str) -> tuple[int, bool, str, int, str]:
-            details = stock_details_lookup.get(symbol, {})
-            industry = str(details.get("industry") or "").strip()
-            market_cap = str(week["market_caps"].get(symbol) or "").strip().casefold()
-            return (
-                0 if symbol in invested_symbols else (
-                    2 if symbol in ignored_symbols else 1
-                ),
-                not bool(industry),
-                industry.casefold(),
-                MARKET_CAP_SORT_ORDER.get(market_cap, 3),
-                symbol,
-            )
-
-        ordered_symbols = sorted(
-            week["symbols"],
-            key=stock_sort_key,
-        )
+        ordered_symbols = sorted(week["symbols"])
         for symbol in ordered_symbols:
             if symbol not in seen_symbols:
                 page_symbols.append(symbol)
@@ -5480,6 +6308,8 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
                 f"{escaped_company_name}</td>"
                 f"<td class='industry-cell'>{escaped_industry}</td>"
                 f"<td class='market-cap-cell'>{market_cap_cell}</td>"
+                f"<td><span class='daily-indicator sector-indicator' data-symbol='{escaped_symbol}' "
+                "data-exchange='NSE'>Loading…</span></td>"
                 "<td class='note-cell'><form class='stock-note-form' "
                 f"data-symbol='{escaped_symbol}'>"
                 f"<textarea class='stock-note-input' rows='1' "
@@ -5528,10 +6358,11 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
             "</div>"
             f"<span class='week-date-summary'>{html.escape(week['date_range'])} · "
             f"{week['stock_count']} stocks</span></header>"
-            "<div class='table-wrap'><table class='week-stock-table'>"
+            "<div class='table-wrap'><table class='week-stock-table' "
+            "data-indicator-sort='sector' data-indicator-endpoint='/api/daily-indicator'>"
             "<thead><tr><th scope='col'>Symbol</th>"
             "<th scope='col'>Company name</th><th scope='col'>Industry</th>"
-            "<th scope='col'>Market cap</th>"
+            "<th scope='col'>Market cap</th><th scope='col'>Daily indicator</th>"
             "<th scope='col'>Stock note</th><th scope='col'>Ignore</th>"
             "<th scope='col'>Invest</th></tr></thead>"
             f"<tbody>{''.join(stock_rows)}</tbody></table></div></section>"
@@ -5599,31 +6430,35 @@ h1 {{ margin:6px 0 4px; font-size:clamp(28px,5vw,42px); line-height:1.15;
 .week-cap-count.small-cap {{ border-color:#cee8d8; color:#32734a; background:#f1faf4; }}
 .table-wrap {{ width:100%; overflow-x:auto; border:1px solid var(--line);
   border-radius:11px; }}
-.week-stock-table {{ width:100%; min-width:1240px; table-layout:fixed;
+.week-stock-table {{ width:100%; min-width:1400px; table-layout:fixed;
   border-collapse:collapse; text-align:left; }}
 .week-stock-table th {{ padding:12px 16px; color:#66728a; background:#f7f8fc;
   font-size:10px; font-weight:800; letter-spacing:.8px; text-transform:uppercase; }}
-.week-stock-table th:nth-child(1) {{ width:14%; }}
-.week-stock-table th:nth-child(2) {{ width:17%; }}
-.week-stock-table th:nth-child(3) {{ width:12%; }}
-.week-stock-table th:nth-child(4) {{ width:9%; }}
-.week-stock-table th:nth-child(5) {{ width:34%; }}
-.week-stock-table th:nth-child(6),.week-stock-table th:nth-child(7) {{ width:7%; }}
+.week-stock-table th:nth-child(1) {{ width:12%; }}
+.week-stock-table th:nth-child(2) {{ width:14%; }}
+.week-stock-table th:nth-child(3) {{ width:10%; }}
+.week-stock-table th:nth-child(4) {{ width:8%; }}
+.week-stock-table th:nth-child(5) {{ width:12%; }}
+.week-stock-table th:nth-child(6) {{ width:30%; }}
+.week-stock-table th:nth-child(7),.week-stock-table th:nth-child(8) {{ width:7%; }}
 .week-stock-table th:first-child {{ position:sticky; left:0; z-index:2; }}
 .week-stock-table td {{ padding:5px 10px; border-top:1px solid #edf0f5;
   color:#44516a; font-size:13px; vertical-align:middle; }}
 .week-stock-table tbody tr:hover {{ background:#fafaff; }}
-.week-stock-table .symbol-code {{ width:14%; color:#25334b;
+.week-stock-table .symbol-code {{ width:12%; color:#25334b;
   position:sticky; left:0; z-index:1; background:white;
   font:750 16px ui-monospace,SFMono-Regular,Menlo,monospace; }}
 .week-stock-table .symbol-code a {{ color:inherit; text-decoration:none; }}
 .week-stock-table .symbol-code a:hover {{ color:#5549cb; text-decoration:underline; }}
-.week-stock-table .company-name {{ width:17%; overflow:hidden;
+.week-stock-table .company-name {{ width:14%; overflow:hidden;
   text-overflow:ellipsis; white-space:nowrap; }}
-.week-stock-table .industry-cell {{ width:12%; }}
-.market-cap-cell {{ width:9%; color:#44516a; white-space:nowrap; }}
+.week-stock-table .industry-cell {{ width:10%; }}
+.market-cap-cell {{ width:8%; color:#44516a; white-space:nowrap; }}
 .market-cap-missing {{ color:#9aa3b5; }}
-.note-cell {{ width:34%; min-width:360px; }}
+.sector-indicator {{ display:block; min-width:140px; color:#25364c; font-size:11px; font-weight:800; }}
+.sector-indicator small {{ display:block; color:#526078; font-size:10px; font-weight:400; }}
+.sector-indicator.unavailable {{ color:#a24444; }}
+.note-cell {{ width:30%; min-width:360px; }}
 .stock-note-form {{ display:grid; grid-template-columns:minmax(0,1fr) auto;
   align-items:center; gap:5px; }}
 .stock-note-input {{ min-height:38px; width:100%; resize:vertical; padding:5px 8px;
@@ -5688,7 +6523,8 @@ h1 {{ margin:6px 0 4px; font-size:clamp(28px,5vw,42px); line-height:1.15;
 <div class="detail-count"><strong>{len(selected_sector['symbols']):,}</strong>
 <span>distinct stocks</span></div></header>
 <section class="stock-toolbar"><div><h2>Selected stocks</h2>
-<p>Showing {escaped_sector} stocks from {escaped_month}, newest week first.</p></div>
+<p>Showing {escaped_sector} stocks from {escaped_month}, newest week first.
+Each week sorts by daily indicator as results load; sorting pauses while a row is focused.</p></div>
 <div class="stock-toolbar-actions">
 {render_copy_button(",".join(page_symbols), label="Copy all symbols", text="Copy symbols")}
 <input id="stock-search" class="stock-search" type="search"
@@ -5696,6 +6532,9 @@ placeholder="Search symbols..." aria-label="Search stock symbols"></div></sectio
 <section id="week-grid" class="week-grid" aria-label="Weekly stocks in {escaped_sector}, {escaped_month}">
 {weekly_sections_html}</section>
 <p id="no-results" class="no-results">No matching stocks found.</p>
+<p class="detail-footer">Daily indicators use the latest available daily data, which can be delayed
+and may change during market hours. Current indicators are shown even for past weeks;
+they are not buy or sell recommendations.</p>
 <footer class="detail-footer">Notes, ignored stocks, and invested stocks are stored in the
 Stock Notes, Ignored Stocks, and Invested Stocks worksheets. Ignore and Invest are mutually
 exclusive; clear a note and save to remove it.</footer>
@@ -5819,7 +6658,7 @@ for (const checkbox of document.querySelectorAll(".stock-invest-input")) {{
     );
   }});
 }}
-</script>{SYMBOL_COPY_SCRIPT}</body></html>"""
+</script>{DAILY_INDICATOR_SCRIPT}{SYMBOL_COPY_SCRIPT}</body></html>"""
     )
 
 

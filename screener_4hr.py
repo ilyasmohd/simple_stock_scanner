@@ -20,18 +20,20 @@ The script:
     runs ``long_indicator.run_for_symbol`` on the given ``--timeframe`` and returns
     the most recent ``stock_status`` value.
   - Prints the symbols whose latest status is ``BUY`` or ``STRONG_BUY``.
-  - Writes the matching pairs to a CSV file. For 4h, only a completed
-    same-day NSE candle is used.
+  - Writes the matching pairs to a CSV file. For 4h, prefers the forming
+    candle and otherwise uses a recent completed candle.
 """
 
 import argparse
 import csv
+import sqlite3
 import sys
 from datetime import datetime, time
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+import investment_history
 
 # Try to import the long_indicator module. It must expose run_for_symbol and RSSettings.
 try:
@@ -93,14 +95,26 @@ def _read_invested_symbols(path: Path) -> set[str]:
     return invested_symbols
 
 
-def completed_4h_candle(now: datetime) -> tuple[pd.Timestamp, str]:
-    """Return the start and close-time label of today's latest completed NSE candle."""
+def scan_4h_window(now: datetime) -> tuple[pd.Timestamp, str]:
+    """Identify today's scan window independently of the selected data candle."""
     now = now.astimezone(ZoneInfo("Asia/Kolkata"))
-    if now.time() >= time(15, 30):
-        return pd.Timestamp(now.replace(hour=13, minute=15, second=0, microsecond=0)), "1530"
     if now.time() >= time(13, 15):
-        return pd.Timestamp(now.replace(hour=9, minute=15, second=0, microsecond=0)), "1315"
-    raise ValueError("No 4h NSE candle has completed today; run after 13:15 IST")
+        return pd.Timestamp(now.replace(hour=13, minute=15, second=0, microsecond=0)), "1530"
+    return pd.Timestamp(now.replace(hour=9, minute=15, second=0, microsecond=0)), "1315"
+
+
+def latest_4h_status(symbol: str, as_of: datetime) -> tuple[str, pd.Timestamp, str]:
+    result = run_for_symbol(symbol, timeframe="4h", as_of_4h=pd.Timestamp(as_of))
+    candle = result.attrs.get("signal_candle_start")
+    state = result.attrs.get("signal_candle_state")
+    if result.empty or not isinstance(candle, pd.Timestamp) or state not in {"forming", "completed"}:
+        raise ValueError(f"No valid 4-hour candle metadata for {symbol}")
+    if result.index[-1] != candle:
+        raise ValueError(f"Indicator candle does not match the selected candle for {symbol}")
+    status = result.iloc[-1]["stock_status"]
+    if not isinstance(status, str) or not status.strip():
+        raise ValueError(f"Insufficient data to determine stock status for {symbol}")
+    return status, candle, state
 
 
 def latest_status(
@@ -140,8 +154,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         timeframe = normalize_timeframe(args.timeframe)
-        candle_start, close_label = (
-            completed_4h_candle(datetime.now(ZoneInfo("Asia/Kolkata")))
+        scan_time = datetime.now(ZoneInfo("Asia/Kolkata"))
+        window_start, close_label = (
+            scan_4h_window(scan_time)
             if timeframe == "4h" else (None, None)
         )
         symbols_to_check = args.symbols if args.symbols else sorted(load_invested_from_xlsx())
@@ -152,9 +167,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     auto_invest_dir = Path(__file__).resolve().parent / "auto_invest"
-    if candle_start is not None:
-        default_out = auto_invest_dir / f"screener_4hr_{candle_start:%Y-%m-%d}_{close_label}.csv"
-        print(f"Using completed NSE candle starting {candle_start:%Y-%m-%d %H:%M} IST")
+    if window_start is not None:
+        default_out = auto_invest_dir / f"screener_4hr_{scan_time:%Y-%m-%d}_{close_label}.csv"
+        print("Using a forming 4-hour candle when available; otherwise a recent completed candle.")
     else:
         today = datetime.now().strftime("%Y-%m-%d")
         default_out = auto_invest_dir / f"screener_4hr_{today}.csv"
@@ -162,23 +177,41 @@ def main(argv: list[str] | None = None) -> int:
 
     buy_or_strong = []
     errors = []
+    scan_results = []
+    candle_details = {}
     for sym in symbols_to_check:
         print(f"Analyzing {sym}...", end="\n", flush=True)
         try:
-            status = latest_status(sym, args.timeframe, candle_start)
+            if window_start is not None:
+                status, candle, state = latest_4h_status(sym, scan_time)
+                candle_details[sym] = (candle.isoformat(), state)
+                print(f"  {sym}: {status}; candle {candle:%Y-%m-%d %H:%M} IST ({state})")
+            else:
+                status = latest_status(sym, timeframe)
         except Exception as exc:
-            errors.append((sym, str(exc)))
+            error = str(exc) or type(exc).__name__
+            errors.append((sym, error))
+            scan_results.append((sym, None, error))
             continue
+        scan_results.append((sym, str(status), None))
         if status in (STATUS_BUY, STATUS_STRONG_BUY):
             buy_or_strong.append((sym, status))
+    if window_start is not None:
+        try:
+            investment_history.record_scan(window_start.isoformat(), out_path, scan_results, candle_details)
+        except (OSError, sqlite3.Error) as exc:
+            print(f"Could not record scan history: {exc}. No results were written.", file=sys.stderr)
+            return 1
     if errors:
         print("Errors while analyzing some symbols:", file=sys.stderr)
         for sym, err in errors:
             print(f"  {sym}: {err}", file=sys.stderr)
-        print("No results were written.", file=sys.stderr)
-        if out_path.exists():
-            print(f"Warning: an older file still exists at {out_path}; do not use it as this run's result.", file=sys.stderr)
-        return 1
+        if window_start is None or len(errors) == len(symbols_to_check):
+            print("No results were written.", file=sys.stderr)
+            if out_path.exists():
+                print(f"Warning: an older file still exists at {out_path}; do not use it as this run's result.", file=sys.stderr)
+            return 1
+        print("Partial scan: failed symbols are excluded from the results.", file=sys.stderr)
 
     if buy_or_strong:
         print(f"Stocks with BUY or STRONG_BUY status ({args.timeframe} timeframe):\n")

@@ -708,15 +708,81 @@ def fetch_ohlcv(
     return df
 
 
+def select_4h_signal_data(
+    base: pd.DataFrame, comparative: pd.DataFrame, as_of: pd.Timestamp
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.Timestamp, str]:
+    """Choose a shared forming or recently completed NSE 4-hour candle."""
+    as_of = pd.Timestamp(as_of)
+    if as_of.tz is None or base.index.tz is None or comparative.index.tz is None:
+        raise ValueError("4-hour signal data and scan time must be timezone-aware.")
+    as_of = as_of.tz_convert(IST)
+    base = base.tz_convert(IST)
+    comparative = comparative.tz_convert(IST)
+    required = ["open", "high", "low", "close"]
+
+    def available(start: pd.Timestamp, hours: int) -> bool:
+        expected = pd.date_range(start, periods=hours, freq="h")
+        for data in (base, comparative):
+            if not set(required).issubset(data.columns) or not expected.isin(data.index).all():
+                return False
+            values = data.loc[expected, required].apply(pd.to_numeric, errors="coerce")
+            if not np.isfinite(values.to_numpy()).all():
+                return False
+        return True
+
+    today = as_of.normalize()
+    morning = today + pd.Timedelta(hours=9, minutes=15)
+    afternoon = today + pd.Timedelta(hours=13, minutes=15)
+    close = today + pd.Timedelta(hours=15, minutes=30)
+    selected = None
+    if morning <= as_of < close:
+        start = morning if as_of < afternoon else afternoon
+        hours = int((as_of - start) // pd.Timedelta(hours=1)) + 1
+        if available(start, hours):
+            selected = (start, hours, "forming")
+    if selected is None:
+        for days_ago in range(4):
+            day = today - pd.Timedelta(days=days_ago)
+            for hour, duration, close_hour, close_minute in (
+                (13, 3, 15, 30), (9, 4, 13, 15)
+            ):
+                start = day + pd.Timedelta(hours=hour, minutes=15)
+                end = day + pd.Timedelta(hours=close_hour, minutes=close_minute)
+                if end <= as_of and available(start, duration):
+                    selected = (start, duration, "completed")
+                    break
+            if selected:
+                break
+    if selected is None:
+        raise ValueError("No matching 4-hour stock and benchmark candle within 3 calendar days.")
+    start, hours, state = selected
+    last_hour = start + pd.Timedelta(hours=hours - 1)
+    return (
+        resample_intraday(base.loc[:last_hour], 240),
+        resample_intraday(comparative.loc[:last_hour], 240),
+        start,
+        state,
+    )
+
+
 def run_for_symbol(
     symbol: str,
     timeframe: str = "1d",
     settings: Optional[RSSettings] = None,
     period: Optional[str] = None,
     completed_4h_start: Optional[pd.Timestamp] = None,
+    as_of_4h: Optional[pd.Timestamp] = None,
 ) -> pd.DataFrame:
     s = settings or RSSettings()
-    if completed_4h_start is None:
+    signal_candle = None
+    if as_of_4h is not None:
+        if normalize_timeframe(timeframe) != "4h" or completed_4h_start is not None:
+            raise ValueError("Forming-candle selection requires 4h without a completed-candle override.")
+        base_hours = fetch_ohlcv(symbol, "1h", period)
+        comp_hours = fetch_ohlcv(s.comparative_symbol, "1h", period)
+        base_df, comp_df, start, state = select_4h_signal_data(base_hours, comp_hours, as_of_4h)
+        signal_candle = (start, state)
+    elif completed_4h_start is None:
         base_df = fetch_ohlcv(symbol, timeframe, period)
         comp_df = fetch_ohlcv(s.comparative_symbol, timeframe, period)
     else:
@@ -732,6 +798,8 @@ def run_for_symbol(
     # Supertrend + layered stock_status, on the very same bars / timeframe as everything above
     result = add_supertrend_and_status(result, base_df, s)
 
+    if signal_candle is not None:
+        result.attrs["signal_candle_start"], result.attrs["signal_candle_state"] = signal_candle
     return result
 
 
