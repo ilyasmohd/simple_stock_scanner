@@ -41,6 +41,8 @@ class ZerodhaPortfolioBalanceTests(unittest.TestCase):
                 self.assertIn("active holdings", page)
                 self.assertIn("TEST", page)
                 self.assertIn("Daily indicator", page)
+                self.assertIn("<th scope=\"col\">Speed score</th>", page)
+                self.assertIn("class='speed-score'", page)
                 self.assertIn("data-symbol='TEST' data-exchange='NSE'", page)
                 self.client.margins.assert_called_with("equity")
 
@@ -167,7 +169,10 @@ class SectorIndicatorPageTests(unittest.TestCase):
              patch.object(sector_status, "load_stock_ignores", return_value={"AAA"}), \
              patch.object(sector_status, "load_stock_investments", return_value={"ZZZ"}):
             page = sector_status.sector_detail("2026-12", "Healthcare").body.decode("utf-8")
-        self.assertIn("<th scope='col'>Daily indicator</th><th scope='col'>Stock note</th>", page)
+        self.assertIn(
+            "<th scope='col'>Daily indicator</th><th scope='col'>Speed score</th>"
+            "<th scope='col'>Stock note</th>", page
+        )
         self.assertIn("data-indicator-sort='sector'", page)
         self.assertIn("data-indicator-endpoint='/api/daily-indicator'", page)
         for symbol in symbols:
@@ -191,9 +196,17 @@ class ShortlistIndicatorPageTests(unittest.TestCase):
              patch.object(sector_status, "load_stock_details_lookup", return_value=details), \
              patch.object(sector_status, "load_stock_notes", return_value={"ZZZ": "Existing note"}):
             page = sector_status.invested_stocks().body.decode("utf-8")
-        self.assertIn('<th scope="col">Daily indicator</th><th scope="col">Notes</th>', page)
-        self.assertIn("class='investment-table' data-indicator-endpoint='/api/daily-indicator'", page)
+        self.assertIn(
+            '<th scope="col">Daily indicator</th><th scope="col">Speed score</th>'
+            '<th scope="col">Notes</th>', page
+        )
+        self.assertIn("class='speed-score'", page)
+        self.assertIn(
+            "class='investment-table' data-indicator-sort='shortlist' "
+            "data-indicator-endpoint='/api/daily-indicator'", page
+        )
         self.assertNotIn("data-indicator-sort='sector'", page)
+        self.assertIn("data-indicator-sort='shortlist'", page)
         self.assertIn("data-symbol='ZZZ' data-exchange='NSE'", page)
         self.assertIn("Existing note", page)
         self.assertLess(page.index("data-symbol='ZZZ'>"), page.index("data-symbol='AAA'>"))

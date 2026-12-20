@@ -39,6 +39,7 @@ from pydantic import BaseModel, Field
 from requests.exceptions import RequestException
 from yfinance.exceptions import YFException
 from symbol_copy import SYMBOL_COPY_CSS, SYMBOL_COPY_SCRIPT, render_copy_button
+from speed_score import compute_speed_score, describe_speed_metrics
 from settings_store import (
     ApplicationSettings,
     load_application_settings,
@@ -2918,6 +2919,7 @@ DAILY_INDICATOR_SCRIPT = """
       ["UP_OR_SIDEWAYS", 2], ["DOWNTREND", 4]
     ])
   };
+  priorities.shortlist = priorities.sector;
   const groups = new Map();
   for (const table of tables) {
     for (const body of table.tBodies) {
@@ -2934,24 +2936,38 @@ DAILY_INDICATOR_SCRIPT = """
       });
     }
   }
+  function isTyping(body) {
+    const active = document.activeElement;
+    return body.contains(active)
+      && active.matches("textarea, input:not([type=checkbox]):not([type=radio])");
+  }
   function sortBody(body) {
     const mode = body.closest("table").dataset.indicatorSort;
     if (!mode) return;
-    if (body.contains(document.activeElement)) {
+    // Only hold the order while a note is being typed; other focus must not block sorting.
+    if (isTyping(body)) {
       body.dataset.sortPending = "true";
       return;
     }
     delete body.dataset.sortPending;
-    const fallback = mode === "sector" ? 3 : 5;
+    const active = document.activeElement;
+    const fallback = mode === "portfolio" ? 5 : 3;
     const ranks = priorities[mode];
+    const speed = row => mode === "portfolio" ? 0 : Number(row.dataset.speedScore ?? -1);
     const rows = [...body.rows].sort((a, b) =>
       (ranks.get(a.dataset.indicatorStatus) ?? fallback)
         - (ranks.get(b.dataset.indicatorStatus) ?? fallback)
+        || speed(b) - speed(a)
         || Number(a.dataset.indicatorOrder) - Number(b.dataset.indicatorOrder)
     );
     rows.forEach((row, index) => {
       if (body.rows[index] !== row) body.insertBefore(row, body.rows[index]);
     });
+    body.querySelectorAll(".investment-sno").forEach((cell, index) => {
+      cell.textContent = index + 1;
+    });
+    if (body.contains(active) && document.activeElement !== active)
+      active.focus({ preventScroll: true });
   }
   async function loadIndicator(cells) {
     cells = cells.filter(cell => cell.isConnected);
@@ -2978,6 +2994,21 @@ DAILY_INDICATOR_SCRIPT = """
         const rowClass = sortMode === "portfolio" ? rowClasses.get(result.status)
           : sortMode === "sector" ? sectorRowClasses.get(result.status) : undefined;
         if (rowClass) row.classList.add(rowClass);
+        const speedCell = row.querySelector(".speed-score");
+        if (speedCell) {
+          if (result.speed_score) {
+            row.dataset.speedScore = result.speed_score;
+            const score = document.createElement("strong");
+            score.textContent = result.speed_score;
+            const label = document.createElement("small");
+            label.textContent = result.speed_label;
+            speedCell.replaceChildren(score, label);
+            speedCell.title = result.speed_details || "";
+          } else {
+            speedCell.textContent = "—";
+            speedCell.title = "Not enough daily data for a speed score.";
+          }
+        }
         cell.textContent = result.status.replaceAll("_", " ");
         const date = document.createElement("small");
         date.textContent = `Daily · ${result.as_of}` +
@@ -2990,6 +3021,8 @@ DAILY_INDICATOR_SCRIPT = """
         cell.textContent = "Unavailable";
         cell.title = error.message || "Could not load daily indicator.";
         cell.classList.add("unavailable");
+        const speedCell = cell.closest("tr").querySelector(".speed-score");
+        if (speedCell) speedCell.textContent = "—";
       }
     }
     for (const body of new Set(cells.filter(cell => cell.isConnected).map(cell => cell.closest("tbody"))))
@@ -3000,7 +3033,9 @@ DAILY_INDICATOR_SCRIPT = """
     while (pending.length) await loadIndicator(pending.shift());
   }
   const workerCount = Math.min(2, pending.length);
-  for (let i = 0; i < workerCount; i++) worker();
+  Promise.all(Array.from({ length: workerCount }, worker)).then(() => {
+    for (const table of tables) for (const body of table.tBodies) sortBody(body);
+  });
 })();
 </script>
 """
@@ -3045,6 +3080,7 @@ def _render_zerodha_holding(
         "by Zerodha holdings.'>Not provided</td>"
         f"<td><span class='daily-indicator holding-indicator' data-symbol='{html.escape(symbol, quote=True)}' "
         f"data-exchange='{html.escape(exchange, quote=True)}'>Loading…</span></td>"
+        "<td><span class='speed-score'>Loading…</span></td>"
         f"<td><span class='pnl-badge {pnl_class}'>{pnl_label}</span>"
         f"<strong class='pnl-value {pnl_class}'>{pnl_display}</strong></td>"
         "<td><strong class='invested-value'>"
@@ -3166,7 +3202,7 @@ body {{ margin:0; background:#f4f6fb; color:#17243a;
 
     if not rows:
         rows.append(
-            "<tr><td class='empty' colspan='8'>No active delivery holdings found.</td></tr>"
+            "<tr><td class='empty' colspan='9'>No active delivery holdings found.</td></tr>"
         )
     invested_display = (
         _format_zerodha_amount(invested_total)
@@ -3243,7 +3279,7 @@ h1 {{ margin:9px 0 10px; font-size:clamp(29px,4vw,41px); letter-spacing:-1.3px; 
 .note {{ margin:0 0 13px; color:var(--muted); font-size:11px; }}
 .table-wrap {{ overflow-x:auto; border:1px solid #e0e6ef; border-radius:16px;
   background:white; box-shadow:0 10px 28px #25334b0c; }}
-table {{ width:100%; min-width:1080px; border-collapse:collapse; text-align:left; }}
+table {{ width:100%; min-width:1180px; border-collapse:collapse; text-align:left; }}
 th {{ padding:15px 14px; color:#64738a; background:#f7f9fc; font-size:10px;
   font-weight:800; letter-spacing:.8px; text-transform:uppercase; }}
 td {{ padding:15px 14px; border-top:1px solid #e9edf3; color:#35445b; vertical-align:middle; }}
@@ -3265,6 +3301,8 @@ tbody tr.signal-strong:hover {{ background:#c7ebd3; }}
 .holding-indicator {{ display:block; min-width:125px; color:#25364c; font-size:11px; font-weight:800; }}
 .holding-indicator small {{ display:block; color:var(--muted); font-size:10px; font-weight:400; }}
 .holding-indicator.unavailable {{ color:#a24444; }}
+.speed-score {{ display:block; min-width:70px; color:#25364c; font-size:15px; font-weight:800; cursor:help; }}
+.speed-score small {{ display:block; color:var(--muted); font-size:10px; font-weight:400; }}
 .pnl-badge {{ display:inline-flex; margin-right:7px; padding:4px 8px; border:1px solid;
   border-radius:999px; font-size:9px; font-weight:800; white-space:nowrap; }}
 .pnl-badge.profit {{ border-color:#cce8d6; color:#277947; background:#eff9f2; }}
@@ -3313,11 +3351,15 @@ tbody tr.signal-strong:hover {{ background:#c7ebd3; }}
 <p class="note">Buy dates are not included in Zerodha's holdings response. Invested amount is
 average price multiplied by active quantity. Daily indicator data may be delayed; today's
 candle can change until the market closes. Row colors reflect the daily indicator, not P&amp;L.
+Speed score (0–100) measures how fast the stock is rising: ATR-adjusted 10- and 20-day moves,
+trend efficiency, ADX and relative volume; hover a score for details.
 Status is not a sell recommendation.</p>
 <div class="table-wrap"><table data-indicator-sort="portfolio" data-indicator-endpoint="/api/portfolio-indicator"><thead><tr>
 <th scope="col">Symbol</th><th scope="col">Name</th><th scope="col">Sector</th>
 <th scope="col">Industry</th><th scope="col">Buy date</th><th scope="col">Daily indicator</th>
-<th scope="col">Profit / loss</th><th scope="col">Invested amount</th>
+<th scope="col">Speed score</th>
+<th scope="col">Profit / loss</th>
+<th scope="col">Invested amount</th>
 </tr></thead><tbody>{''.join(rows)}</tbody></table></div>
 <footer class="footer">Holdings and P&amp;L are returned by Zerodha Kite. Names, sectors and industries
 are matched from the local stock master and latest scan data.</footer>
@@ -3354,10 +3396,20 @@ def daily_indicator(symbol: str, exchange: str) -> dict[str, str]:
         as_of = pd.Timestamp(result.index[-1])
         if pd.isna(as_of):
             raise ValueError("The daily indicator has no valid data date.")
-        return {
+        payload = {
             "symbol": symbol, "lookup_symbol": lookup_symbol, "exchange": exchange,
             "status": status, "as_of": as_of.date().isoformat(),
         }
+        try:
+            speed = compute_speed_score(result.attrs.get("base_ohlcv"))
+        except Exception:
+            logging.exception("Could not calculate speed score for %s:%s", exchange, symbol)
+            speed = None
+        if speed:
+            payload["speed_score"] = str(speed["score"])
+            payload["speed_label"] = speed["label"]
+            payload["speed_details"] = describe_speed_metrics(speed["metrics"])
+        return payload
     except Exception as exc:
         logging.exception("Could not calculate daily indicator for %s:%s", exchange, symbol)
         raise HTTPException(status_code=502, detail="Daily indicator unavailable; retry later.") from exc
@@ -4662,6 +4714,7 @@ def invested_stocks() -> HTMLResponse:
             f"{escaped_market_cap}</span></td>"
             f"<td><span class='daily-indicator shortlist-indicator' data-symbol='{escaped_symbol}' "
             "data-exchange='NSE'>Loading…</span></td>"
+            "<td><span class='speed-score'>Loading…</span></td>"
             "<td class='investment-notes'><form class='investment-note-form' "
             f"data-symbol='{escaped_symbol}'>"
             f"<textarea class='investment-note-input' rows='2' "
@@ -4685,10 +4738,12 @@ def invested_stocks() -> HTMLResponse:
             "<details class='investment-sector-group' open>"
             f"<summary class='investment-sector-heading'>{escaped_sector}</summary>"
             "<div class='investment-sector-table-wrap'>"
-            "<table class='investment-table' data-indicator-endpoint='/api/daily-indicator'><thead><tr>"
+            "<table class='investment-table' data-indicator-sort='shortlist' "
+            "data-indicator-endpoint='/api/daily-indicator'><thead><tr>"
             '<th scope="col">S. No</th><th scope="col">Symbol</th>'
             '<th scope="col">Company name</th><th scope="col">Industry</th>'
-            '<th scope="col">Market cap</th><th scope="col">Daily indicator</th><th scope="col">Notes</th>'
+            '<th scope="col">Market cap</th><th scope="col">Daily indicator</th>'
+            '<th scope="col">Speed score</th><th scope="col">Notes</th>'
             '<th scope="col">Invest</th></tr></thead>'
             f"<tbody>{''.join(sector_rows)}</tbody></table></div></details>"
         )
@@ -4755,7 +4810,7 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
 .investment-sector-group[open] > .investment-sector-heading::before {{
   transform:rotate(45deg); }}
 .investment-sector-table-wrap {{ overflow-x:auto; }}
-.investment-table {{ width:100%; min-width:1350px; border-collapse:collapse; text-align:left; }}
+.investment-table {{ width:100%; min-width:1450px; border-collapse:collapse; text-align:left; }}
 .investment-table th {{ padding:13px 15px; color:#758198; background:#f8f9fc;
   font-size:10px; font-weight:800; letter-spacing:.8px; text-transform:uppercase; }}
 .investment-table td {{ padding:12px 15px; border-top:1px solid #edf0f5;
@@ -4770,6 +4825,8 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
 .shortlist-indicator {{ display:block; min-width:140px; color:#25364c; font-size:11px; font-weight:800; }}
 .shortlist-indicator small {{ display:block; color:#526078; font-size:10px; font-weight:400; }}
 .shortlist-indicator.unavailable {{ color:#a24444; }}
+.speed-score {{ display:block; min-width:70px; color:#25364c; font-size:15px; font-weight:800; cursor:help; }}
+.speed-score small {{ display:block; color:#526078; font-size:10px; font-weight:400; }}
 .market-cap-pill {{ display:inline-flex; padding:5px 9px; border:1px solid #dfe4ed;
   border-radius:999px; color:#64718a; background:#f7f8fc; font-size:10px;
   font-weight:750; white-space:nowrap; }}
@@ -6327,6 +6384,7 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
                 f"<td class='market-cap-cell'>{market_cap_cell}</td>"
                 f"<td><span class='daily-indicator sector-indicator' data-symbol='{escaped_symbol}' "
                 "data-exchange='NSE'>Loading…</span></td>"
+                "<td class='speed-cell'><span class='speed-score'>Loading…</span></td>"
                 "<td class='note-cell'><form class='stock-note-form' "
                 f"data-symbol='{escaped_symbol}'>"
                 f"<textarea class='stock-note-input' rows='1' "
@@ -6380,6 +6438,7 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
             "<thead><tr><th scope='col'>Symbol</th>"
             "<th scope='col'>Company name</th><th scope='col'>Industry</th>"
             "<th scope='col'>Market cap</th><th scope='col'>Daily indicator</th>"
+            "<th scope='col'>Speed score</th>"
             "<th scope='col'>Stock note</th><th scope='col'>Ignore</th>"
             "<th scope='col'>Invest</th></tr></thead>"
             f"<tbody>{''.join(stock_rows)}</tbody></table></div></section>"
@@ -6447,7 +6506,7 @@ h1 {{ margin:6px 0 4px; font-size:clamp(28px,5vw,42px); line-height:1.15;
 .week-cap-count.small-cap {{ border-color:#cee8d8; color:#32734a; background:#f1faf4; }}
 .table-wrap {{ width:100%; overflow-x:auto; border:1px solid var(--line);
   border-radius:11px; }}
-.week-stock-table {{ width:100%; min-width:1400px; table-layout:fixed;
+.week-stock-table {{ width:100%; min-width:1500px; table-layout:fixed;
   border-collapse:collapse; text-align:left; }}
 .week-stock-table th {{ padding:12px 16px; color:#66728a; background:#f7f8fc;
   font-size:10px; font-weight:800; letter-spacing:.8px; text-transform:uppercase; }}
@@ -6456,8 +6515,9 @@ h1 {{ margin:6px 0 4px; font-size:clamp(28px,5vw,42px); line-height:1.15;
 .week-stock-table th:nth-child(3) {{ width:10%; }}
 .week-stock-table th:nth-child(4) {{ width:8%; }}
 .week-stock-table th:nth-child(5) {{ width:12%; }}
-.week-stock-table th:nth-child(6) {{ width:30%; }}
-.week-stock-table th:nth-child(7),.week-stock-table th:nth-child(8) {{ width:7%; }}
+.week-stock-table th:nth-child(6) {{ width:9%; }}
+.week-stock-table th:nth-child(7) {{ width:21%; }}
+.week-stock-table th:nth-child(8),.week-stock-table th:nth-child(9) {{ width:7%; }}
 .week-stock-table th:first-child {{ position:sticky; left:0; z-index:2; }}
 .week-stock-table td {{ padding:5px 10px; border-top:1px solid #edf0f5;
   color:#44516a; font-size:13px; vertical-align:middle; }}
@@ -6475,6 +6535,8 @@ h1 {{ margin:6px 0 4px; font-size:clamp(28px,5vw,42px); line-height:1.15;
 .sector-indicator {{ display:block; min-width:140px; color:#25364c; font-size:11px; font-weight:800; }}
 .sector-indicator small {{ display:block; color:#526078; font-size:10px; font-weight:400; }}
 .sector-indicator.unavailable {{ color:#a24444; }}
+.speed-score {{ display:block; color:#25364c; font-size:15px; font-weight:800; cursor:help; }}
+.speed-score small {{ display:block; color:#526078; font-size:10px; font-weight:400; }}
 .note-cell {{ width:30%; min-width:360px; }}
 .stock-note-form {{ display:grid; grid-template-columns:minmax(0,1fr) auto;
   align-items:center; gap:5px; }}

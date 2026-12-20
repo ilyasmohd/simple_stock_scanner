@@ -797,6 +797,7 @@ def run_for_symbol(
 
     # Supertrend + layered stock_status, on the very same bars / timeframe as everything above
     result = add_supertrend_and_status(result, base_df, s)
+    result.attrs["base_ohlcv"] = base_df  # lets callers reuse the fetched bars
 
     if signal_candle is not None:
         result.attrs["signal_candle_start"], result.attrs["signal_candle_state"] = signal_candle
