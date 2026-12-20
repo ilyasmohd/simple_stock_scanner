@@ -2354,7 +2354,7 @@ def _build_weekly_rankings(
 def load_stock_details_lookup(
     masterdata_path: Path = MASTERDATA_PATH,
 ) -> dict[str, dict[str, str]]:
-    """Load symbol-to-industry and company-name mappings from stock sheets."""
+    """Load symbol-to-sector, industry, and company-name mappings."""
     with pd.ExcelFile(masterdata_path) as workbook:
         stock_sheets = [
             sheet
@@ -2368,7 +2368,7 @@ def load_stock_details_lookup(
             workbook,
             sheet_name=stock_sheets,
             usecols=lambda column: str(column).strip()
-            in {"Symbol", "Industry", "Name"},
+            in {"Symbol", "Sector", "Industry", "Name"},
             dtype="string",
         )
     normalized_worksheets = []
@@ -2381,17 +2381,25 @@ def load_stock_details_lookup(
             )
         if "Name" not in worksheet.columns:
             worksheet["Name"] = ""
-        normalized_worksheets.append(worksheet[["Symbol", "Industry", "Name"]])
+        if "Sector" not in worksheet.columns:
+            worksheet["Sector"] = ""
+        normalized_worksheets.append(
+            worksheet[["Symbol", "Sector", "Industry", "Name"]]
+        )
 
     stock_rows = pd.concat(normalized_worksheets, ignore_index=True)
     stock_rows["Symbol"] = stock_rows["Symbol"].fillna("").str.strip().str.upper()
-    for column in ("Industry", "Name"):
+    for column in ("Sector", "Industry", "Name"):
         stock_rows[column] = stock_rows[column].fillna("").str.strip()
     stock_rows = stock_rows[stock_rows["Symbol"].ne("")].drop_duplicates(
         "Symbol", keep="first"
     )
     return {
-        row.Symbol: {"industry": row.Industry, "name": row.Name}
+        row.Symbol: {
+            "sector": row.Sector,
+            "industry": row.Industry,
+            "name": row.Name,
+        }
         for row in stock_rows.itertuples(index=False)
     }
 
@@ -3118,7 +3126,11 @@ body {{ margin:0; background:#f4f6fb; color:#17243a;
         key=lambda holding: (
             classifications.get(
                 str(holding.get("tradingsymbol") or "").strip().upper(), {}
-            ).get("sector", "Unknown").casefold(),
+            ).get("sector")
+            or stock_details.get(
+                str(holding.get("tradingsymbol") or "").strip().upper(), {}
+            ).get("sector")
+            or "Unknown",
             str(holding.get("tradingsymbol") or "").strip().upper(),
         )
     )
@@ -3132,7 +3144,8 @@ body {{ margin:0; background:#f4f6fb; color:#17243a;
         symbol = str(holding.get("tradingsymbol") or "").strip().upper()
         row_html, invested_amount, pnl = _render_zerodha_holding(
             holding,
-            classifications.get(symbol, {}).get("sector", ""),
+            classifications.get(symbol, {}).get("sector")
+            or stock_details.get(symbol, {}).get("sector", ""),
             stock_details.get(symbol, {}),
         )
         rows.append(row_html)
