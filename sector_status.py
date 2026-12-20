@@ -2901,6 +2901,11 @@ DAILY_INDICATOR_SCRIPT = """
     ["RS_OK_WAIT_RSI", "signal-wait"], ["RSI_OK_WAIT_RS", "signal-wait"],
     ["BUY", "signal-buy"], ["STRONG_BUY", "signal-strong"]
   ]);
+  const sectorRowClasses = new Map([
+    ["STRONG_BUY", "sector-green"], ["BUY", "sector-green"],
+    ["DOWNTREND", "sector-red"], ["RS_OK_WAIT_RSI", "sector-yellow"],
+    ["RSI_OK_WAIT_RS", "sector-yellow"], ["MIXED", "sector-light-yellow"]
+  ]);
   const priorities = {
     portfolio: new Map([
       ["DOWNTREND", 0], ["MIXED", 1], ["RS_OK_WAIT_RSI", 1],
@@ -2969,9 +2974,10 @@ DAILY_INDICATOR_SCRIPT = """
         if (!cell.isConnected) continue;
         const row = cell.closest("tr");
         row.dataset.indicatorStatus = result.status;
-        const rowClass = rowClasses.get(result.status);
-        if (rowClass && row.closest("table").dataset.indicatorSort === "portfolio")
-          row.classList.add(rowClass);
+        const sortMode = row.closest("table").dataset.indicatorSort;
+        const rowClass = sortMode === "portfolio" ? rowClasses.get(result.status)
+          : sortMode === "sector" ? sectorRowClasses.get(result.status) : undefined;
+        if (rowClass) row.classList.add(rowClass);
         cell.textContent = result.status.replaceAll("_", " ");
         const date = document.createElement("small");
         date.textContent = `Daily · ${result.as_of}` +
@@ -6297,8 +6303,6 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
             if symbol in invested_symbols:
                 status_classes.append("invested")
             saved_note = html.escape(notes_lookup.get(symbol, ""))
-            if saved_note.strip() and not status_classes:
-                status_classes.append("has-note")
             row_class = "stock-row"
             if status_classes:
                 row_class += " " + " ".join(status_classes)
@@ -6498,21 +6502,10 @@ h1 {{ margin:6px 0 4px; font-size:clamp(28px,5vw,42px); line-height:1.15;
 .ignore-status,.invest-status {{ position:absolute; right:0; bottom:0; left:0;
   height:11px; color:#32734a; font-size:9px; line-height:11px; text-align:center; }}
 .ignore-status.error,.invest-status.error {{ color:#b33d45; }}
-.stock-row.ignored td {{ color:#8892a4; background:#eceff4; }}
-.stock-row.ignored .symbol-code {{ background:#eceff4; }}
-.stock-row.ignored .symbol-code a,.stock-row.ignored .company-name {{
-  color:#8892a4; }}
-.stock-row.ignored .market-cap-cell,.stock-row.ignored .industry-cell {{
-  color:#8892a4; }}
-.stock-row.ignored .stock-note-input {{ color:#8892a4; background:#f1f3f6; }}
-.stock-row.has-note td {{ background:#fff8e8; }}
-.stock-row.has-note .symbol-code {{ background:#fff8e8; }}
-.stock-row.has-note .stock-note-input {{ border-color:#e8c66c; background:#fffdf6; }}
-.stock-row.invested td {{ background:#f1faf4; }}
-.stock-row.invested .symbol-code {{ background:#f1faf4; }}
-.stock-row.invested .symbol-code a,.stock-row.invested .company-name {{
-  color:#32734a; }}
-.stock-row.invested .stock-note-input {{ background:#fbfefc; }}
+.stock-row.sector-green td {{ background:#d8f5df; }}
+.stock-row.sector-red td {{ background:#fbd9d9; }}
+.stock-row.sector-yellow td {{ background:#ffe97a; }}
+.stock-row.sector-light-yellow td {{ background:#fff8cc; }}
 .stock-row[hidden] {{ display:none; }}
 .no-results {{ display:none; padding:28px; border:1px dashed #d9deea;
   border-radius:12px; color:var(--muted); background:white; text-align:center; }}
@@ -6572,15 +6565,6 @@ search.addEventListener("input", () => {{
 }});
 
 for (const form of document.querySelectorAll(".stock-note-form")) {{
-  const row = form.closest(".stock-row");
-  const noteInput = form.querySelector(".stock-note-input");
-  const updateNoteHighlight = () => {{
-    const hasNote = noteInput.value.trim() !== "";
-    const hasStatus = row.querySelector(".stock-ignore-input").checked
-      || row.querySelector(".stock-invest-input").checked;
-    row.classList.toggle("has-note", hasNote && !hasStatus);
-  }};
-  noteInput.addEventListener("input", updateNoteHighlight);
   form.addEventListener("submit", async event => {{
     event.preventDefault();
     const button = form.querySelector(".save-note-button");
@@ -6597,7 +6581,6 @@ for (const form of document.querySelectorAll(".stock-note-form")) {{
       }});
       const result = await response.json();
       if (!response.ok) throw new Error(result.detail || "The note could not be saved.");
-      updateNoteHighlight();
       status.textContent = result.removed
         ? "Note removed from workbook."
         : "Saved to ticker-master-data.xlsx.";
@@ -6635,19 +6618,9 @@ async function saveStockStatus(checkbox, statusClass, endpoint, payloadKey, succ
       investCheckbox.checked = result.invested;
       row.classList.toggle("ignored", result.ignored);
       row.classList.toggle("invested", result.invested);
-      row.classList.toggle(
-        "has-note",
-        row.querySelector(".stock-note-input").value.trim() !== ""
-          && !result.ignored && !result.invested
-      );
       status.textContent = result[payloadKey] ? successText : "Status removed";
     }} catch (error) {{
       checkbox.checked = !checked;
-      row.classList.toggle(
-        "has-note",
-        row.querySelector(".stock-note-input").value.trim() !== ""
-          && !ignoreCheckbox.checked && !investCheckbox.checked
-      );
       status.textContent = `Save failed: ${{error.message}}`;
       status.classList.add("error");
     }} finally {{
