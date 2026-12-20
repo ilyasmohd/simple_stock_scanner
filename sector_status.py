@@ -6594,7 +6594,7 @@ h1 {{ margin:6px 0 4px; font-size:clamp(28px,5vw,42px); line-height:1.15;
 <p>Showing {escaped_sector} stocks from {escaped_month}, newest week first.
 Each week sorts by daily indicator as results load; sorting pauses while a row is focused.</p></div>
 <div class="stock-toolbar-actions">
-{render_copy_button(",".join(page_symbols), label="Copy all symbols", text="Copy symbols")}
+{render_copy_button(",".join(page_symbols), label="Copy buy and strong buy symbols", text="Copy symbols")}
 <input id="stock-search" class="stock-search" type="search"
 placeholder="Search symbols..." aria-label="Search stock symbols"></div></section>
 <section id="week-grid" class="week-grid" aria-label="Weekly stocks in {escaped_sector}, {escaped_month}">
@@ -6612,6 +6612,20 @@ const search = document.getElementById("stock-search");
 const rows = Array.from(document.querySelectorAll(".stock-row"));
 const weeks = Array.from(document.querySelectorAll(".week-card"));
 const noResults = document.getElementById("no-results");
+const sectorCopyButton = document.querySelector(".stock-toolbar .copy-symbol-button");
+if (sectorCopyButton) {{
+  sectorCopyButton.addEventListener("click", event => {{
+    const symbols = [...new Set([...document.querySelectorAll("#week-grid .stock-row")]
+      .filter(row => ["BUY", "STRONG_BUY"].includes(row.dataset.indicatorStatus))
+      .map(row => row.dataset.symbol))];
+    if (!symbols.length) {{
+      event.stopPropagation();
+      sectorCopyButton.nextElementSibling.textContent = "No buy signals";
+      return;
+    }}
+    sectorCopyButton.dataset.copySymbol = symbols.join(",");
+  }});
+}}
 search.addEventListener("input", () => {{
   const query = search.value.trim().toUpperCase();
   let visibleCount = 0;

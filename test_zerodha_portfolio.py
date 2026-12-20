@@ -175,6 +175,10 @@ class SectorIndicatorPageTests(unittest.TestCase):
         )
         self.assertIn("data-indicator-sort='sector'", page)
         self.assertIn("data-indicator-endpoint='/api/daily-indicator'", page)
+        self.assertIn("Copy buy and strong buy symbols", page)
+        self.assertIn('document.querySelectorAll("#week-grid .stock-row")', page)
+        self.assertIn('["BUY", "STRONG_BUY"].includes(row.dataset.indicatorStatus)', page)
+        self.assertIn('sectorCopyButton.nextElementSibling.textContent = "No buy signals"', page)
         for symbol in symbols:
             self.assertIn(f"data-symbol='{symbol}' data-exchange='NSE'", page)
         self.assertLess(page.index("data-symbol='AAA'>"), page.index("data-symbol='MMM'>"))

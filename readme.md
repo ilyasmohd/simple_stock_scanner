@@ -304,7 +304,9 @@ Each week sorts by the current daily indicator: strong buy, buy, mixed/waiting
 priority remain alphabetical. Statuses load asynchronously, with one request
 per distinct symbol per page; sorting pauses while a row has focus. Indicators
 for older weeks still show the latest available daily data, not historical
-signals from that week. Data can be delayed, can change during market hours,
+signals from that week. The Copy symbols button copies each distinct stock with
+a loaded BUY or STRONG BUY signal; wait for indicators to load for a complete
+list. Data can be delayed, can change during market hours,
 and is not a buy or sell recommendation. Sector symbols are looked up on NSE
 without requiring a Zerodha login; a terminal `-BE` is removed for the lookup,
 and the lookup symbol is displayed. Company
