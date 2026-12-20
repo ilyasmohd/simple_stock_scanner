@@ -1,3 +1,4 @@
+import json
 import tempfile
 import threading
 import unittest
@@ -15,6 +16,7 @@ import investment_history
 import investment_workflow as workflow
 import screener_4hr
 import sector_status
+import settings_store
 from investment_portfolio import PortfolioSnapshot, read_snapshot as read_real_snapshot
 
 
@@ -61,7 +63,7 @@ class InvestmentWorkflowTests(unittest.TestCase):
         self.market = Mock(return_value={
             "atr": 10, "atr_period_days": 14, "ema_10": 90, "ema_20": 85, "rsi_14": 60,
         })
-        self.settings = SimpleNamespace(atr_multiplier=2)
+        self.settings = SimpleNamespace(atr_multiplier=2, investment_price_source="zerodha")
 
     def review(self):
         signals = [("ABC", "BUY"), ("DEF", "STRONG_BUY")]
@@ -297,6 +299,56 @@ class InvestmentWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exceeds available cash"):
             self.approve(batch, ("ABC", "DEF"))
         self.assertEqual(workflow.get_batch(batch["id"])["state"], "review")
+
+    def test_old_yahoo_quote_is_used_through_buy_and_gtt(self):
+        self.settings.investment_price_source = "yfinance"
+        self.client.quote.side_effect = PermissionException("No quote permission")
+        def ticker(symbol):
+            return Mock(get_history_metadata=Mock(return_value={
+                "symbol": symbol, "regularMarketPrice": {"ABC.NS": 100, "DEF.NS": 200}[symbol],
+                "regularMarketTime": self.now - timedelta(days=30),
+            }))
+        with patch.object(workflow.yf, "Ticker", side_effect=ticker) as yahoo, \
+             patch("zerodha_buy.place_equity_buy_order", return_value="123") as buy:
+            batch = self.review()
+            self.assertEqual(batch["price_source"], "yfinance")
+            self.settings.investment_price_source = "zerodha"
+            self.approve(batch)
+            workflow.monitor_once(lambda: self.client, Mock())
+            self.client.order_history.return_value = [{
+                "status": "COMPLETE", "filled_quantity": 50, "average_price": 100,
+                "exchange_timestamp": self.now,
+            }]
+            workflow.monitor_once(lambda: self.client, Mock())
+            self.client.place_gtt.return_value = {"trigger_id": 321}
+            workflow.monitor_once(lambda: self.client, Mock())
+        self.assertEqual([call.args[0] for call in yahoo.call_args_list],
+                         ["ABC.NS", "DEF.NS", "ABC.NS", "ABC.NS", "ABC.NS"])
+        self.client.quote.assert_not_called()
+        buy.assert_called_once()
+        self.assertEqual(self.client.place_gtt.call_args.kwargs["last_price"], 100)
+
+    def test_existing_batches_default_to_zerodha_after_migration(self):
+        db = investment_history.connect()
+        with db:
+            db.execute(
+                "CREATE TABLE investment_batches (id TEXT PRIMARY KEY, scan_key TEXT NOT NULL, "
+                "scan_run_id INTEGER NOT NULL, created_at TEXT NOT NULL, balance REAL NOT NULL, "
+                "state TEXT NOT NULL, error TEXT NOT NULL DEFAULT '', discount REAL NOT NULL DEFAULT 2, "
+                "account_id TEXT NOT NULL DEFAULT '')"
+            )
+            db.execute(
+                "INSERT INTO investment_batches (id, scan_key, scan_run_id, created_at, balance, state) "
+                "VALUES ('old', 'scan', 1, '2026-01-01', 100, 'review')"
+            )
+        db.close()
+        db = workflow.connect()
+        try:
+            self.assertEqual(db.execute(
+                "SELECT price_source FROM investment_batches WHERE id='old'"
+            ).fetchone()["price_source"], "zerodha")
+        finally:
+            db.close()
 
     def test_bse_exposure_allows_review_and_nse_holding_remains_blocked(self):
         self.client.holdings.return_value = [
@@ -549,6 +601,50 @@ class InvestmentMonitorLifespanTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(sector_status._investment_monitor_thread.is_alive())
                     raise RuntimeError("application error")
             self.assertFalse(sector_status._investment_monitor_thread.is_alive())
+
+
+class InvestmentPriceSourceTests(unittest.TestCase):
+    def test_yahoo_quote_does_not_require_a_recent_timestamp(self):
+        metadata = {"symbol": "ABC.NS", "regularMarketPrice": 100}
+        with patch.object(workflow.yf, "Ticker") as ticker:
+            ticker.return_value.get_history_metadata.return_value = metadata
+            self.assertEqual(workflow.yahoo_quote_price("ABC"), 100)
+            metadata["regularMarketTime"] = datetime(2000, 1, 1, tzinfo=investment_history.IST)
+            self.assertEqual(workflow.yahoo_quote_price("ABC"), 100)
+            metadata["regularMarketTime"] = None
+            self.assertEqual(workflow.yahoo_quote_price("ABC"), 100)
+            metadata["regularMarketPrice"] = float("nan")
+            with self.assertRaisesRegex(ValueError, "positive and finite"):
+                workflow.yahoo_quote_price("ABC")
+            metadata.update(regularMarketPrice=100, symbol="DEF.NS")
+            with self.assertRaisesRegex(ValueError, "matching quote"):
+                workflow.yahoo_quote_price("ABC")
+
+    def test_settings_support_old_files_and_reject_invalid_source(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "settings.json"
+            values = {"atr_period_days": 22, "atr_multiplier": 2, "risk_reward_ratio": 2}
+            with patch.object(settings_store, "APPLICATION_SETTINGS_PATH", path):
+                path.write_text(json.dumps(values), encoding="utf-8")
+                settings = settings_store.load_application_settings()
+                self.assertEqual(settings.investment_price_source, "zerodha")
+                settings.investment_price_source = "yfinance"
+                settings_store.save_application_settings(settings)
+                self.assertEqual(settings_store.load_application_settings().investment_price_source, "yfinance")
+                values["investment_price_source"] = "invalid"
+                path.write_text(json.dumps(values), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    settings_store.load_application_settings()
+
+    def test_settings_page_preserves_selected_price_source(self):
+        settings = settings_store.ApplicationSettings(
+            atr_period_days=22, atr_multiplier=2, risk_reward_ratio=2,
+            investment_price_source="yfinance",
+        )
+        with patch.object(sector_status, "load_application_settings", return_value=settings):
+            page = sector_status.application_settings_page().body.decode("utf-8")
+        self.assertIn('<option value="yfinance" selected>', page)
+        self.assertIn('investment_price_source: values.get("investment_price_source")', page)
 
 
 if __name__ == "__main__":

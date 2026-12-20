@@ -3608,6 +3608,7 @@ input[type=number] {width:75px} .muted {color:#59667b}
 <section class="warning"><strong>Real money and protection:</strong>
 Approval submits real market buy orders sequentially. Prices, fees and gaps can exceed estimates;
 neither the 1% estimate nor a GTT limit guarantees a maximum loss or execution.
+Yahoo prices may be delayed or inaccurate; the app does not check their age.
 The app and computer must stay running and connected; log in to Zerodha daily.
 GTT sell authorization may be required. Check Kite if monitoring stops, a fill is partial,
 or protection is uncertain. Forming 4-hour signals can change; completed fallback candles
@@ -3675,7 +3676,7 @@ discountInput.addEventListener("input", updateTotal);
 function render(data) {
   batch = data; items.replaceChildren();
   document.getElementById("summary").textContent =
-    `Scan ${data.scan_key} | Starting cash ₹${money(data.balance)} | 1% risk budget per stock ₹${money(data.balance * .01)} | Batch: ${data.state}`;
+    `Scan ${data.scan_key} | Price source: ${data.price_source} | Starting cash ₹${money(data.balance)} | 1% risk budget per stock ₹${money(data.balance * .01)} | Batch: ${data.state}`;
   message.textContent = data.error || (data.items.length ? "" : "No BUY or STRONG_BUY signals among successfully scanned stocks.");
   message.className = data.error ? "error" : "";
   closeBatch.hidden = !["active","halted"].includes(data.state);
@@ -5026,10 +5027,10 @@ h1 {{ margin:7px 0 9px; font-size:clamp(28px,4vw,40px); line-height:1.15;
   font-size:12px; font-weight:850; }}
 .setting-field p {{ min-height:36px; margin:0 0 12px; color:var(--muted);
   font-size:10px; }}
-.setting-field input {{ width:100%; min-height:45px; padding:9px 11px;
+.setting-field input, .setting-field select {{ width:100%; min-height:45px; padding:9px 11px;
   border:1px solid #dfe4ed; border-radius:9px; outline:none; color:var(--ink);
   background:#fff; font:inherit; font-size:16px; font-weight:800; }}
-.setting-field input:focus {{ border-color:var(--violet);
+.setting-field input:focus, .setting-field select:focus {{ border-color:var(--violet);
   box-shadow:0 0 0 3px #7168df1c; }}
 .setting-unit {{ display:block; margin-top:7px; color:#8992a6; font-size:10px; }}
 .settings-note {{ display:flex; gap:11px; margin-top:16px; padding:13px 15px;
@@ -5089,6 +5090,13 @@ step="any" value="{settings.atr_multiplier:g}" required>
 <input id="risk-reward-ratio" name="risk_reward_ratio" type="number" min="0.01"
 step="any" value="{settings.risk_reward_ratio:g}" required>
 <span class="setting-unit">R reward for every 1R risk</span></div>
+<div class="setting-field"><div class="setting-icon" aria-hidden="true">₹</div>
+<label for="investment-price-source">Investment review price source</label>
+<p>Yahoo prices may be delayed or inaccurate; their age is not checked. Yahoo says its data is not intended for trading.</p>
+<select id="investment-price-source" name="investment_price_source">
+<option value="zerodha" {"selected" if settings.investment_price_source == "zerodha" else ""}>Zerodha</option>
+<option value="yfinance" {"selected" if settings.investment_price_source == "yfinance" else ""}>Yahoo Finance</option>
+</select><span class="setting-unit">Used for new investment reviews</span></div>
 </div>
 <div class="settings-note"><span aria-hidden="true">ⓘ</span><span><strong>Applied to new calculations.</strong>
 Saved setup records remain as they were when saved; the live planner uses these settings
@@ -5114,7 +5122,8 @@ document.getElementById("settings-form").addEventListener("submit", async event 
       body: JSON.stringify({{
         atr_period_days: Number(values.get("atr_period_days")),
         atr_multiplier: Number(values.get("atr_multiplier")),
-        risk_reward_ratio: Number(values.get("risk_reward_ratio"))
+        risk_reward_ratio: Number(values.get("risk_reward_ratio")),
+        investment_price_source: values.get("investment_price_source")
       }})
     }});
     const result = await response.json();

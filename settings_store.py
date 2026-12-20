@@ -8,6 +8,7 @@ import os
 import tempfile
 import threading
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field, StrictInt
 
@@ -24,6 +25,7 @@ class ApplicationSettings(BaseModel):
     atr_period_days: StrictInt = Field(ge=1, le=500)
     atr_multiplier: float = Field(gt=0)
     risk_reward_ratio: float = Field(gt=0)
+    investment_price_source: Literal["zerodha", "yfinance"] = "zerodha"
 
 
 def _validate_finite_settings(settings: ApplicationSettings) -> None:
@@ -39,7 +41,8 @@ def load_application_settings() -> ApplicationSettings:
     if not isinstance(values, dict):
         raise ValueError("The application settings file must contain a JSON object.")
     expected_keys = set(ApplicationSettings.model_fields)
-    if set(values) != expected_keys:
+    required_keys = expected_keys - {"investment_price_source"}
+    if not required_keys.issubset(values) or set(values) - expected_keys:
         raise ValueError(
             "The application settings file must contain exactly: "
             + ", ".join(sorted(expected_keys))

@@ -1,5 +1,6 @@
 {
   "atr_period_days": 22,
   "atr_multiplier": 2.0,
-  "risk_reward_ratio": 2.0
+  "risk_reward_ratio": 2.0,
+  "investment_price_source": "yfinance"
 }

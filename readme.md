@@ -49,16 +49,25 @@ after a refresh, with its scan time; a new failed scan does not make old
 signals current.
 
 To invest, select **Prepare buy review**. This separately requires a Zerodha
-login, available balance, portfolio data and Kite quote permission. A broker
-error is shown without hiding the scan results; it does not place orders or
+login, available balance and portfolio data. Selecting Zerodha as the price
+source also requires Kite quote permission. A broker error is shown without
+hiding the scan results; it does not place orders or
 enable approval. Each review uses the displayed scan's unique output file,
 checked against its recorded results. The scan must be less than one hour old,
 from the current IST date and scan window. A failed scan cannot silently reuse
 an older CSV. An empty candidate list does not mean stocks omitted due to errors
 were checked. The normal-session and market-data limitations above still apply.
 
+Set `investment_price_source` in `application_settings.json` (or Application
+Settings) to `zerodha` or `yfinance`. The selected source is fixed
+for each review, including approval, buy checks and GTT setup. Yahoo requires
+permission for automated data collection and says its data is not intended
+for trading or investing. Yahoo data may be delayed or inaccurate. The app
+does not check Yahoo quote timestamps or reject quotes based on their age;
+check the price in Kite before confirming an order.
+
 The review snapshots Kite's available equity cash once. For every candidate it
-uses the Kite quote, the setup planner's configured daily ATR period and
+uses the selected quote, the setup planner's configured daily ATR period and
 multiplier, and a tick-rounded stop to calculate
 `floor((starting cash * 1%) / (quote - stop))`. The same starting cash is
 used for every candidate. A 2:1 target is shown; the tradebook recalculates

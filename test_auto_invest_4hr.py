@@ -327,10 +327,11 @@ class ZerodhaBuyTests(unittest.TestCase):
     def test_token_setup_matches_sell_session_helpers(self):
         with patch.object(zerodha_buy, "load_secrets", return_value=("key", "secret")), \
              patch.object(zerodha_buy, "get_todays_access_token", return_value="token"), \
-             patch.object(zerodha_buy, "get_static_ip_proxies", return_value=None), \
+             patch.object(zerodha_buy, "get_static_ip_proxies",
+                          return_value={"https": "http://proxy.test:8080"}), \
              patch.object(zerodha_buy, "KiteConnect") as kite:
             client = zerodha_buy.get_kite_client()
-            kite.assert_called_once_with(api_key="key", proxies=None)
+            kite.assert_called_once_with(api_key="key", proxies={"https": "http://proxy.test:8080"})
             client.set_access_token.assert_called_once_with("token")
             self.assertFalse(client.reqsession.trust_env)
         with patch.object(zerodha_buy, "load_secrets", return_value=("key", "secret")), \

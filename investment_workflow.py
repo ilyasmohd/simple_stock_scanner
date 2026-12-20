@@ -15,6 +15,7 @@ from decimal import Decimal, ROUND_FLOOR
 from pathlib import Path
 
 import investment_history
+import yfinance as yf
 from auto_invest_4hr import normalize_nse_symbol, read_symbols
 from screener_4hr import scan_4h_window
 
@@ -68,7 +69,7 @@ def connect() -> sqlite3.Connection:
                 id TEXT PRIMARY KEY, scan_key TEXT NOT NULL, scan_run_id INTEGER NOT NULL,
                 created_at TEXT NOT NULL, balance REAL NOT NULL, state TEXT NOT NULL,
                 error TEXT NOT NULL DEFAULT '', discount REAL NOT NULL DEFAULT 2,
-                account_id TEXT NOT NULL DEFAULT ''
+                account_id TEXT NOT NULL DEFAULT '', price_source TEXT NOT NULL DEFAULT 'zerodha'
             );
             CREATE TABLE IF NOT EXISTS investment_batch_items (
                 batch_id TEXT NOT NULL, symbol TEXT NOT NULL, signal TEXT NOT NULL,
@@ -87,6 +88,8 @@ def connect() -> sqlite3.Connection:
         columns = {row["name"] for row in db.execute("PRAGMA table_info(investment_batches)")}
         if "account_id" not in columns:
             db.execute("ALTER TABLE investment_batches ADD COLUMN account_id TEXT NOT NULL DEFAULT ''")
+        if "price_source" not in columns:
+            db.execute("ALTER TABLE investment_batches ADD COLUMN price_source TEXT NOT NULL DEFAULT 'zerodha'")
         item_columns = {row["name"] for row in db.execute("PRAGMA table_info(investment_batch_items)")}
         for column in ("candle_start", "candle_state"):
             if column not in item_columns:
@@ -125,9 +128,20 @@ def broker_account(client) -> str:
     return account.strip()
 
 
-def quote_prices(client, symbols: list[str]) -> dict[str, float]:
+def yahoo_quote_price(symbol: str) -> float:
+    metadata = yf.Ticker(f"{symbol}.NS").get_history_metadata()
+    if metadata.get("symbol") != f"{symbol}.NS":
+        raise ValueError(f"Yahoo returned no matching quote for {symbol}.")
+    return _positive(metadata.get("regularMarketPrice"), f"{symbol} Yahoo quote")
+
+
+def quote_prices(client, symbols: list[str], source: str = "zerodha") -> dict[str, float]:
     if not symbols:
         return {}
+    if source == "yfinance":
+        return {symbol: yahoo_quote_price(symbol) for symbol in symbols}
+    if source != "zerodha":
+        raise ValueError(f"Unsupported investment price source: {source}")
     quotes = client.quote(*[f"NSE:{symbol}" for symbol in symbols])
     if not isinstance(quotes, dict):
         raise ValueError("Kite returned invalid quotes.")
@@ -363,7 +377,7 @@ def create_review(client, market_data, settings, classifications, details, scan_
     symbols = [symbol for symbol, _ in signals]
     classifications = classifications(set(symbols))
     details = details()
-    prices = quote_prices(client, symbols)
+    prices = quote_prices(client, symbols, settings.investment_price_source)
     instruments = client.instruments("NSE") if symbols else []
     if not isinstance(instruments, list):
         raise ValueError("Kite returned invalid NSE instrument data.")
@@ -408,7 +422,8 @@ def create_review(client, market_data, settings, classifications, details, scan_
                 ).fetchone():
                     state, error = "blocked", "Prior exposure or attempt; use manual re-entry procedure."
                 notes = (
-                    f"4h signal: {signal}; candle: {candle_start} ({candle_state}); review price: {price:.2f}; "
+                    f"4h signal: {signal}; candle: {candle_start} ({candle_state}); "
+                    f"review price ({settings.investment_price_source}): {price:.2f}; "
                     f"daily ATR({data['atr_period_days']}): {atr:.2f}; "
                     f"daily EMA10: {data['ema_10']:.2f}; daily EMA20: {data['ema_20']:.2f}; "
                     f"daily RSI14: {data.get('rsi_14') if data.get('rsi_14') is not None else 'unavailable'}."
@@ -422,9 +437,10 @@ def create_review(client, market_data, settings, classifications, details, scan_
                               "Unknown", "Unknown", "", "blocked", str(exc), None, None))
         with db:
             db.execute(
-                "INSERT INTO investment_batches (id,scan_key,scan_run_id,created_at,balance,state,account_id) "
-                "VALUES (?,?,?,?,?,'review',?)",
-                (batch_id, key, run_id, investment_history.timestamp(), balance, account_id),
+                "INSERT INTO investment_batches (id,scan_key,scan_run_id,created_at,balance,state,account_id,price_source) "
+                "VALUES (?,?,?,?,?,'review',?,?)",
+                (batch_id, key, run_id, investment_history.timestamp(), balance, account_id,
+                 settings.investment_price_source),
             )
             db.executemany(
                 "INSERT INTO investment_batch_items (batch_id,symbol,signal,price,atr,stop,target,"
@@ -461,7 +477,7 @@ def approve_batch(client, batch_id: str, selected: list[str], discount: float) -
     if any(symbol not in rows or rows[symbol]["state"] != "review" for symbol in selected):
         raise ValueError("Only eligible stocks from this review can be approved.")
     get_order_variety(client)
-    prices = quote_prices(client, selected)
+    prices = quote_prices(client, selected, batch["price_source"])
     available = cash_balance(client)
     for symbol in selected:
         item = rows[symbol]
@@ -601,7 +617,7 @@ def _monitor_once(client_factory, save_fill) -> None:
                 save_snapshot(db, snapshot)
                 if symbol in snapshot.held or symbol in snapshot.pending:
                     raise ValueError("Already held or has a pending buy.")
-                price = quote_prices(client, [symbol])[symbol]
+                price = quote_prices(client, [symbol], batch["price_source"])[symbol]
                 if price <= item["stop"] or item["quantity"] * (price - item["stop"]) > batch["balance"] * 0.01:
                     raise ValueError("Current price no longer fits the approved risk plan.")
                 if price * item["quantity"] > cash_balance(client):
@@ -669,7 +685,7 @@ def _monitor_once(client_factory, save_fill) -> None:
                     _halt(db, batch_id, symbol, "failed", f"Buy order ended with status {status}, filled {filled}.")
                 return
             if state == "filled":
-                last = quote_prices(client, [symbol])[symbol]
+                last = quote_prices(client, [symbol], batch["price_source"])[symbol]
                 if last <= item["stop"] or item["fill_price"] <= item["stop"]:
                     raise ValueError("Price is at or below the stop. Protect the filled position manually.")
                 limit = round_down(item["stop"] * (1 - batch["discount"] / 100), item["tick"])
