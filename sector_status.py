@@ -39,7 +39,6 @@ from pydantic import BaseModel, Field
 from requests.exceptions import RequestException
 from yfinance.exceptions import YFException
 from symbol_copy import SYMBOL_COPY_CSS, SYMBOL_COPY_SCRIPT, render_copy_button
-from speed_score import compute_speed_score, describe_speed_metrics
 from settings_store import (
     ApplicationSettings,
     load_application_settings,
@@ -2897,27 +2896,11 @@ DAILY_INDICATOR_SCRIPT = """
 <script>
 (() => {
   const tables = [...document.querySelectorAll("table[data-indicator-endpoint]")];
-  const rowClasses = new Map([
-    ["DOWNTREND", "signal-down"], ["MIXED", "signal-wait"],
-    ["RS_OK_WAIT_RSI", "signal-wait"], ["RSI_OK_WAIT_RS", "signal-wait"],
-    ["BUY", "signal-buy"], ["STRONG_BUY", "signal-strong"]
-  ]);
-  const sectorRowClasses = new Map([
-    ["STRONG_BUY", "sector-green"], ["BUY", "sector-green"],
-    ["DOWNTREND", "sector-red"], ["RS_OK_WAIT_RSI", "sector-yellow"],
-    ["RSI_OK_WAIT_RS", "sector-yellow"], ["MIXED", "sector-light-yellow"]
-  ]);
+  const rowClasses = new Map([["down", "signal-down"], ["up", "signal-buy"]]);
+  const sectorRowClasses = new Map([["down", "sector-red"], ["up", "sector-green"]]);
   const priorities = {
-    portfolio: new Map([
-      ["DOWNTREND", 0], ["MIXED", 1], ["RS_OK_WAIT_RSI", 1],
-      ["RSI_OK_WAIT_RS", 1], ["BUY", 2], ["STRONG_BUY", 3],
-      ["UP_OR_SIDEWAYS", 4]
-    ]),
-    sector: new Map([
-      ["STRONG_BUY", 0], ["BUY", 1], ["MIXED", 2],
-      ["RS_OK_WAIT_RSI", 2], ["RSI_OK_WAIT_RS", 2],
-      ["UP_OR_SIDEWAYS", 2], ["DOWNTREND", 4]
-    ])
+    portfolio: new Map([["down", 0], ["up", 1]]),
+    sector: new Map([["up", 0], ["down", 1]])
   };
   priorities.shortlist = priorities.sector;
   const groups = new Map();
@@ -2951,13 +2934,11 @@ DAILY_INDICATOR_SCRIPT = """
     }
     delete body.dataset.sortPending;
     const active = document.activeElement;
-    const fallback = mode === "portfolio" ? 5 : 3;
+    const fallback = 2;
     const ranks = priorities[mode];
-    const speed = row => mode === "portfolio" ? 0 : Number(row.dataset.speedScore ?? -1);
     const rows = [...body.rows].sort((a, b) =>
-      (ranks.get(a.dataset.indicatorStatus) ?? fallback)
-        - (ranks.get(b.dataset.indicatorStatus) ?? fallback)
-        || speed(b) - speed(a)
+      (ranks.get(a.dataset.indicatorDirection) ?? fallback)
+        - (ranks.get(b.dataset.indicatorDirection) ?? fallback)
         || Number(a.dataset.indicatorOrder) - Number(b.dataset.indicatorOrder)
     );
     rows.forEach((row, index) => {
@@ -2983,33 +2964,18 @@ DAILY_INDICATOR_SCRIPT = """
       const response = await fetch(`${endpoint}?${query}`);
       const result = await response.json();
       if (!response.ok) throw new Error(result.detail || "Indicator unavailable");
-      if (typeof result.status !== "string" || !result.status.trim()
+      if (typeof result.direction !== "string" || !result.direction.trim()
           || typeof result.as_of !== "string" || !result.as_of)
         throw new Error("Indicator response is incomplete.");
       for (const cell of cells) {
         if (!cell.isConnected) continue;
         const row = cell.closest("tr");
-        row.dataset.indicatorStatus = result.status;
+        row.dataset.indicatorDirection = result.direction;
         const sortMode = row.closest("table").dataset.indicatorSort;
-        const rowClass = sortMode === "portfolio" ? rowClasses.get(result.status)
-          : sortMode === "sector" ? sectorRowClasses.get(result.status) : undefined;
+        const rowClass = sortMode === "portfolio" ? rowClasses.get(result.direction)
+          : sortMode === "sector" ? sectorRowClasses.get(result.direction) : undefined;
         if (rowClass) row.classList.add(rowClass);
-        const speedCell = row.querySelector(".speed-score");
-        if (speedCell) {
-          if (result.speed_score) {
-            row.dataset.speedScore = result.speed_score;
-            const score = document.createElement("strong");
-            score.textContent = result.speed_score;
-            const label = document.createElement("small");
-            label.textContent = result.speed_label;
-            speedCell.replaceChildren(score, label);
-            speedCell.title = result.speed_details || "";
-          } else {
-            speedCell.textContent = "—";
-            speedCell.title = "Not enough daily data for a speed score.";
-          }
-        }
-        cell.textContent = result.status.replaceAll("_", " ");
+        cell.textContent = result.direction;
         const date = document.createElement("small");
         date.textContent = `Daily · ${result.as_of}` +
           (result.lookup_symbol !== result.symbol ? ` · using ${result.exchange}:${result.lookup_symbol}` : "");
@@ -3021,8 +2987,6 @@ DAILY_INDICATOR_SCRIPT = """
         cell.textContent = "Unavailable";
         cell.title = error.message || "Could not load daily indicator.";
         cell.classList.add("unavailable");
-        const speedCell = cell.closest("tr").querySelector(".speed-score");
-        if (speedCell) speedCell.textContent = "—";
       }
     }
     for (const body of new Set(cells.filter(cell => cell.isConnected).map(cell => cell.closest("tbody"))))
@@ -3080,7 +3044,6 @@ def _render_zerodha_holding(
         "by Zerodha holdings.'>Not provided</td>"
         f"<td><span class='daily-indicator holding-indicator' data-symbol='{html.escape(symbol, quote=True)}' "
         f"data-exchange='{html.escape(exchange, quote=True)}'>Loading…</span></td>"
-        "<td><span class='speed-score'>Loading…</span></td>"
         f"<td><span class='pnl-badge {pnl_class}'>{pnl_label}</span>"
         f"<strong class='pnl-value {pnl_class}'>{pnl_display}</strong></td>"
         "<td><strong class='invested-value'>"
@@ -3275,7 +3238,7 @@ h1 {{ margin:9px 0 10px; font-size:clamp(29px,4vw,41px); letter-spacing:-1.3px; 
   color:#44516a; font-size:10px; font-weight:700; }}
 .legend i {{ width:9px; height:9px; border-radius:50%; }}
 .legend .down {{ background:#e28c8c; }} .legend .wait {{ background:#dfbd50; }}
-.legend .buy {{ background:#83cda0; }} .legend .strong {{ background:#40ad72; }}
+.legend .buy {{ background:#83cda0; }}
 .note {{ margin:0 0 13px; color:var(--muted); font-size:11px; }}
 .table-wrap {{ overflow-x:auto; border:1px solid #e0e6ef; border-radius:16px;
   background:white; box-shadow:0 10px 28px #25334b0c; }}
@@ -3288,11 +3251,9 @@ tbody tr:hover {{ background:#f7f9fc; }}
 tbody tr.signal-down {{ background:#fff0ef; }}
 tbody tr.signal-wait {{ background:#fff8df; }}
 tbody tr.signal-buy {{ background:#edf9f1; }}
-tbody tr.signal-strong {{ background:#d8f3e1; }}
 tbody tr.signal-down:hover {{ background:#ffe5e3; }}
 tbody tr.signal-wait:hover {{ background:#fff1c8; }}
 tbody tr.signal-buy:hover {{ background:#def3e5; }}
-tbody tr.signal-strong:hover {{ background:#c7ebd3; }}
 .symbol {{ min-width:105px; font:750 14px ui-monospace,SFMono-Regular,Menlo,monospace; }}
 .symbol a {{ color:#293750; text-decoration:none; }}
 .symbol a:hover {{ color:var(--accent); text-decoration:underline; }}
@@ -3301,8 +3262,6 @@ tbody tr.signal-strong:hover {{ background:#c7ebd3; }}
 .holding-indicator {{ display:block; min-width:125px; color:#25364c; font-size:11px; font-weight:800; }}
 .holding-indicator small {{ display:block; color:var(--muted); font-size:10px; font-weight:400; }}
 .holding-indicator.unavailable {{ color:#a24444; }}
-.speed-score {{ display:block; min-width:70px; color:#25364c; font-size:15px; font-weight:800; cursor:help; }}
-.speed-score small {{ display:block; color:var(--muted); font-size:10px; font-weight:400; }}
 .pnl-badge {{ display:inline-flex; margin-right:7px; padding:4px 8px; border:1px solid;
   border-radius:999px; font-size:9px; font-weight:800; white-space:nowrap; }}
 .pnl-badge.profit {{ border-color:#cce8d6; color:#277947; background:#eff9f2; }}
@@ -3341,23 +3300,18 @@ tbody tr.signal-strong:hover {{ background:#c7ebd3; }}
 <div class="metric"><span>Stocks in profit</span><strong>{profit_count:,}</strong></div>
 </section>
 <div class="holdings-heading"><div><h2>Delivery holdings</h2>
-<p>Daily indicator signals for your current holdings</p></div>
-<div class="legend" aria-label="Daily indicator color key">
-<span><i class="down" aria-hidden="true"></i>Downtrend</span>
-<span><i class="wait" aria-hidden="true"></i>Mixed / waiting</span>
-<span><i class="buy" aria-hidden="true"></i>Buy</span>
-<span><i class="strong" aria-hidden="true"></i>Strong buy</span>
+<p>RSI(50) direction for your current holdings</p></div>
+<div class="legend" aria-label="Direction color key">
+<span><i class="down" aria-hidden="true"></i>Down</span>
+<span><i class="buy" aria-hidden="true"></i>Up</span>
 </div></div>
 <p class="note">Buy dates are not included in Zerodha's holdings response. Invested amount is
-average price multiplied by active quantity. Daily indicator data may be delayed; today's
-candle can change until the market closes. Row colors reflect the daily indicator, not P&amp;L.
-Speed score (0–100) measures how fast the stock is rising: ATR-adjusted 10- and 20-day moves,
-trend efficiency, ADX and relative volume; hover a score for details.
-Status is not a sell recommendation.</p>
+average price multiplied by active quantity. Direction is "up" when the daily RSI(50) is above its
+50-period SMA and "down" otherwise; data may be delayed and today's candle can change until the
+market closes. Row colors reflect the direction, not P&amp;L. Direction is not a sell recommendation.</p>
 <div class="table-wrap"><table data-indicator-sort="portfolio" data-indicator-endpoint="/api/portfolio-indicator"><thead><tr>
 <th scope="col">Symbol</th><th scope="col">Name</th><th scope="col">Sector</th>
-<th scope="col">Industry</th><th scope="col">Buy date</th><th scope="col">Daily indicator</th>
-<th scope="col">Speed score</th>
+<th scope="col">Industry</th><th scope="col">Buy date</th><th scope="col">Direction</th>
 <th scope="col">Profit / loss</th>
 <th scope="col">Invested amount</th>
 </tr></thead><tbody>{''.join(rows)}</tbody></table></div>
@@ -3370,7 +3324,7 @@ are matched from the local stock master and latest scan data.</footer>
 
 @app.get("/api/portfolio-indicator")
 def portfolio_indicator(symbol: str, exchange: str) -> dict[str, str]:
-    """Return the latest daily indicator without blocking the holdings page."""
+    """Return the latest daily direction without blocking the holdings page."""
     if get_todays_access_token() is None:
         raise HTTPException(status_code=401, detail="Log in to Zerodha again.")
     return daily_indicator(symbol, exchange)
@@ -3378,41 +3332,31 @@ def portfolio_indicator(symbol: str, exchange: str) -> dict[str, str]:
 
 @app.get("/api/daily-indicator")
 def daily_indicator(symbol: str, exchange: str) -> dict[str, str]:
-    """Return a daily indicator without requiring a Zerodha session."""
+    """Return a daily RSI(50) direction without requiring a Zerodha session."""
     symbol = symbol.strip().upper()
     exchange = exchange.strip().upper()
     if exchange not in {"NSE", "BSE"} or not re.fullmatch(r"[A-Z0-9][A-Z0-9&_-]*", symbol):
         raise HTTPException(status_code=422, detail="Unsupported exchange or stock symbol.")
     lookup_symbol = symbol[:-3] if exchange == "NSE" and symbol.endswith("-BE") else symbol
     try:
-        from long_indicator import run_for_symbol
+        from rsi_signal import build_table as build_rsi_table
 
-        result = run_for_symbol(f"{exchange}:{lookup_symbol}", timeframe="1d")
-        if result.empty or "stock_status" not in result.columns:
-            raise ValueError("No daily indicator data was returned.")
-        status = result["stock_status"].iloc[-1]
-        if not isinstance(status, str) or not status.strip():
-            raise ValueError("Insufficient data for a daily indicator.")
-        as_of = pd.Timestamp(result.index[-1])
+        table = build_rsi_table(f"{exchange}:{lookup_symbol}", "1d", bars=1)
+        if table.empty:
+            raise ValueError("No daily RSI data was returned.")
+        direction = table["direction"].iloc[-1]
+        if direction not in {"up", "down"}:
+            raise ValueError("Insufficient data for the RSI direction.")
+        as_of = pd.Timestamp(table["date"].iloc[-1])
         if pd.isna(as_of):
-            raise ValueError("The daily indicator has no valid data date.")
-        payload = {
+            raise ValueError("The RSI direction has no valid data date.")
+        return {
             "symbol": symbol, "lookup_symbol": lookup_symbol, "exchange": exchange,
-            "status": status, "as_of": as_of.date().isoformat(),
+            "direction": direction, "as_of": as_of.date().isoformat(),
         }
-        try:
-            speed = compute_speed_score(result.attrs.get("base_ohlcv"))
-        except Exception:
-            logging.exception("Could not calculate speed score for %s:%s", exchange, symbol)
-            speed = None
-        if speed:
-            payload["speed_score"] = str(speed["score"])
-            payload["speed_label"] = speed["label"]
-            payload["speed_details"] = describe_speed_metrics(speed["metrics"])
-        return payload
     except Exception as exc:
         logging.exception("Could not calculate daily indicator for %s:%s", exchange, symbol)
-        raise HTTPException(status_code=502, detail="Daily indicator unavailable; retry later.") from exc
+        raise HTTPException(status_code=502, detail="RSI direction unavailable; retry later.") from exc
 
 
 @app.get("/api/sector-summary")
@@ -4715,7 +4659,6 @@ def invested_stocks() -> HTMLResponse:
             f"{escaped_market_cap}</span></td>"
             f"<td><span class='daily-indicator shortlist-indicator' data-symbol='{escaped_symbol}' "
             "data-exchange='NSE'>Loading…</span></td>"
-            "<td><span class='speed-score'>Loading…</span></td>"
             "<td class='investment-notes'><form class='investment-note-form' "
             f"data-symbol='{escaped_symbol}'>"
             f"<textarea class='investment-note-input' rows='2' "
@@ -4743,8 +4686,8 @@ def invested_stocks() -> HTMLResponse:
             "data-indicator-endpoint='/api/daily-indicator'><thead><tr>"
             '<th scope="col">S. No</th><th scope="col">Symbol</th>'
             '<th scope="col">Company name</th><th scope="col">Industry</th>'
-            '<th scope="col">Market cap</th><th scope="col">Daily indicator</th>'
-            '<th scope="col">Speed score</th><th scope="col">Notes</th>'
+            '<th scope="col">Market cap</th><th scope="col">Direction</th>'
+            '<th scope="col">Notes</th>'
             '<th scope="col">Invest</th></tr></thead>'
             f"<tbody>{''.join(sector_rows)}</tbody></table></div></details>"
         )
@@ -4826,8 +4769,6 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
 .shortlist-indicator {{ display:block; min-width:140px; color:#25364c; font-size:11px; font-weight:800; }}
 .shortlist-indicator small {{ display:block; color:#526078; font-size:10px; font-weight:400; }}
 .shortlist-indicator.unavailable {{ color:#a24444; }}
-.speed-score {{ display:block; min-width:70px; color:#25364c; font-size:15px; font-weight:800; cursor:help; }}
-.speed-score small {{ display:block; color:#526078; font-size:10px; font-weight:400; }}
 .market-cap-pill {{ display:inline-flex; padding:5px 9px; border:1px solid #dfe4ed;
   border-radius:999px; color:#64718a; background:#f7f8fc; font-size:10px;
   font-weight:750; white-space:nowrap; }}
@@ -4876,8 +4817,8 @@ h1 {{ margin:6px 0 8px; font-size:clamp(28px,4vw,40px); line-height:1.15;
 </div><div class="invest-total"><strong id="invested-count">{len(ordered_symbols):,}</strong>
 <span>Short Listed stocks</span></div></section>
 <section class="invest-toolbar"><div><h2>Investment list</h2>
-<p>Sector and market cap reflect each stock's latest classified scan. Daily indicator data
-may be delayed or change during market hours and is not a buy or sell recommendation.</p></div>
+<p>Sector and market cap reflect each stock's latest classified scan. Direction is the daily
+RSI(50) versus its SMA, may be delayed or change during market hours, and is not a buy or sell recommendation.</p></div>
 <div class="invest-toolbar-actions">
 {render_copy_button(",".join(ordered_symbols), label="Copy all symbols", text="Copy symbols")}
 </div></section>
@@ -6393,7 +6334,6 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
                 f"<td class='market-cap-cell'>{market_cap_cell}</td>"
                 f"<td><span class='daily-indicator sector-indicator' data-symbol='{escaped_symbol}' "
                 "data-exchange='NSE'>Loading…</span></td>"
-                "<td class='speed-cell'><span class='speed-score'>Loading…</span></td>"
                 "<td class='note-cell'><form class='stock-note-form' "
                 f"data-symbol='{escaped_symbol}'>"
                 f"<textarea class='stock-note-input' rows='1' "
@@ -6446,8 +6386,7 @@ def sector_detail(month_key: str, sector: str) -> HTMLResponse:
             "data-indicator-sort='sector' data-indicator-endpoint='/api/daily-indicator'>"
             "<thead><tr><th scope='col'>Symbol</th>"
             "<th scope='col'>Company name</th><th scope='col'>Industry</th>"
-            "<th scope='col'>Market cap</th><th scope='col'>Daily indicator</th>"
-            "<th scope='col'>Speed score</th>"
+            "<th scope='col'>Market cap</th><th scope='col'>Direction</th>"
             "<th scope='col'>Stock note</th><th scope='col'>Ignore</th>"
             "<th scope='col'>Invest</th></tr></thead>"
             f"<tbody>{''.join(stock_rows)}</tbody></table></div></section>"
@@ -6544,8 +6483,6 @@ h1 {{ margin:6px 0 4px; font-size:clamp(28px,5vw,42px); line-height:1.15;
 .sector-indicator {{ display:block; min-width:140px; color:#25364c; font-size:11px; font-weight:800; }}
 .sector-indicator small {{ display:block; color:#526078; font-size:10px; font-weight:400; }}
 .sector-indicator.unavailable {{ color:#a24444; }}
-.speed-score {{ display:block; color:#25364c; font-size:15px; font-weight:800; cursor:help; }}
-.speed-score small {{ display:block; color:#526078; font-size:10px; font-weight:400; }}
 .note-cell {{ width:30%; min-width:360px; }}
 .stock-note-form {{ display:grid; grid-template-columns:minmax(0,1fr) auto;
   align-items:center; gap:5px; }}
@@ -6601,17 +6538,17 @@ h1 {{ margin:6px 0 4px; font-size:clamp(28px,5vw,42px); line-height:1.15;
 <span>distinct stocks</span></div></header>
 <section class="stock-toolbar"><div><h2>Selected stocks</h2>
 <p>Showing {escaped_sector} stocks from {escaped_month}, newest week first.
-Each week sorts by daily indicator as results load; sorting pauses while a row is focused.</p></div>
+Each week sorts by RSI direction as results load; sorting pauses while a row is focused.</p></div>
 <div class="stock-toolbar-actions">
-{render_copy_button(",".join(page_symbols), label="Copy buy and strong buy symbols", text="Copy symbols")}
+{render_copy_button(",".join(page_symbols), label="Copy up-direction symbols", text="Copy symbols")}
 <input id="stock-search" class="stock-search" type="search"
 placeholder="Search symbols..." aria-label="Search stock symbols"></div></section>
 <section id="week-grid" class="week-grid" aria-label="Weekly stocks in {escaped_sector}, {escaped_month}">
 {weekly_sections_html}</section>
 <p id="no-results" class="no-results">No matching stocks found.</p>
-<p class="detail-footer">Daily indicators use the latest available daily data, which can be delayed
-and may change during market hours. Current indicators are shown even for past weeks;
-they are not buy or sell recommendations.</p>
+<p class="detail-footer">Direction is the daily RSI(50) versus its 50-period SMA ("up" when above), using the
+latest available daily data, which can be delayed and may change during market hours. Current
+directions are shown even for past weeks; they are not buy or sell recommendations.</p>
 <footer class="detail-footer">Notes, ignored stocks, and invested stocks are stored in the
 Stock Notes, Ignored Stocks, and Invested Stocks worksheets. Ignore and Invest are mutually
 exclusive; clear a note and save to remove it.</footer>
@@ -6625,11 +6562,11 @@ const sectorCopyButton = document.querySelector(".stock-toolbar .copy-symbol-but
 if (sectorCopyButton) {{
   sectorCopyButton.addEventListener("click", event => {{
     const symbols = [...new Set([...document.querySelectorAll("#week-grid .stock-row")]
-      .filter(row => ["BUY", "STRONG_BUY"].includes(row.dataset.indicatorStatus))
+      .filter(row => row.dataset.indicatorDirection === "up")
       .map(row => row.dataset.symbol))];
     if (!symbols.length) {{
       event.stopPropagation();
-      sectorCopyButton.nextElementSibling.textContent = "No buy signals";
+      sectorCopyButton.nextElementSibling.textContent = "No up-direction stocks";
       return;
     }}
     sectorCopyButton.dataset.copySymbol = symbols.join(",");
